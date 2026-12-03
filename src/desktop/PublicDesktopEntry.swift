@@ -115,6 +115,7 @@ final class PublicDesktopEntry: NSObject, NSApplicationDelegate, NSWindowDelegat
         actions.addItem(withTitle: "导入专用线路…", action: #selector(importRoute), keyEquivalent: "o").target = self
         actions.addItem(withTitle: "重试或恢复自动保护…", action: #selector(retry), keyEquivalent: "").target = self
         actions.addItem(withTitle: "停用 Claude 出站保护…", action: #selector(pauseProtection), keyEquivalent: "").target = self
+        actions.addItem(withTitle: "在访达显示真机调试日志", action: #selector(EntryFirewall.revealDeviceDebugLog), keyEquivalent: "").target = firewall
         actions.addItem(withTitle: "退出专用入口", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         NSApp.mainMenu = menu
 

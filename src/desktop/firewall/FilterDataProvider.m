@@ -1,16 +1,39 @@
 #import <NetworkExtension/NetworkExtension.h>
 #import "EgressPolicy.h"
 #import "GateListener.h"
+#import "DeviceFlowResolver.h"
 #import <Security/Security.h>
+#import <os/log.h>
+#import <time.h>
 
 @interface CEFilterDataProvider : NEFilterDataProvider
 @property (nonatomic) uid_t owner;
 @property (nonatomic, copy) NSString *hostID;
 @property (nonatomic, copy) NSString *team;
 @property (nonatomic, copy) NSArray<NSString *> *roots;
+@property (atomic, strong) CEDeviceFlowResolver *deviceResolver;
 @end
 
 @implementation CEFilterDataProvider
+
+- (void)logDevicePort:(uint16_t)port allowed:(BOOL)allowed reason:(NSString *)reason verifiedPorts:(NSArray<NSNumber *> *)ports {
+    static os_log_t log;
+    static NSCache<NSNumber *, NSDictionary *> *recent;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        log = os_log_create(NSBundle.mainBundle.bundleIdentifier.UTF8String ?: "ClaudeEntry.firewall", "AppleDeviceDebug");
+        recent = [[NSCache alloc] init];
+        recent.countLimit = 512;
+    });
+    if (!CEShouldRecordDeviceDecision(recent, port, allowed, reason, ports, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW))) return;
+    // All public fields are fixed labels or validated numeric ports. No endpoints or device IDs.
+    NSString *verified = ports.count ? [[ports valueForKey:@"stringValue"] componentsJoinedByString:@","] : @"none";
+    os_log_with_type(log, OS_LOG_TYPE_DEFAULT,
+        "tool=devicectl transport=ipv6-tcp port=%{public}u decision=%{public}s reason=%{public}@ verified_ports=%{public}@",
+        (unsigned)port, allowed ? "allow" : "block", reason, verified);
+    [self.deviceResolver mirrorDecisionOnPort:port allowed:allowed reason:reason verifiedPorts:ports];
+}
+
 - (void)startFilterWithCompletionHandler:(void (^)(NSError *))completion {
     NSDictionary *config = self.filterConfiguration.vendorConfiguration;
     NSNumber *uid = config[@"owner"];
@@ -62,7 +85,19 @@
         [rules addObject:[[NEFilterRule alloc] initWithNetworkRule:match action:NEFilterActionFilterData]];
     }
     [self applySettings:[[NEFilterSettings alloc] initWithRules:rules defaultAction:NEFilterActionAllow]
-      completionHandler:completion];
+      completionHandler:^(NSError *error) {
+        if (!error) {
+            self.deviceResolver = [[CEDeviceFlowResolver alloc] initWithOwner:self.owner hostID:self.hostID team:self.team];
+            [self.deviceResolver start];
+        }
+        completion(error);
+    }];
+}
+
+- (void)stopFilterWithReason:(NEProviderStopReason)reason completionHandler:(void (^)(void))completion {
+    [self.deviceResolver stop];
+    self.deviceResolver = nil;
+    completion();
 }
 
 - (NEFilterNewFlowVerdict *)handleNewFlow:(NEFilterFlow *)flow {
@@ -74,7 +109,22 @@
     if (!managed && [peer.hostname isEqual:@"127.0.0.1"]) {
         managed = CEIsDiagnosticClient(flow.sourceProcessAuditToken, self.owner, self.hostID, self.team);
     }
-    if (managed && !dedicated) return NEFilterNewFlowVerdict.dropVerdict;
+    if (managed && !dedicated) {
+        if (CEDeviceSocketCandidate(peer.hostname, peer.port, socket.socketFamily, socket.socketType, socket.socketProtocol) &&
+            CEIsAppleDeviceControl(flow.sourceProcessAuditToken, self.owner)) {
+            uint16_t port = (uint16_t)peer.port.integerValue;
+            CEDeviceRequestStatus status = [self.deviceResolver requestSnapshotForAddress:peer.hostname completion:^(NSData *snapshot) {
+                NSArray<NSNumber *> *verified;
+                NSString *reason;
+                BOOL found = CEDeviceEndpointListed(peer.hostname, peer.port, snapshot, &verified, &reason);
+                [self resumeFlow:flow withVerdict:found ? NEFilterNewFlowVerdict.allowVerdict : NEFilterNewFlowVerdict.dropVerdict];
+                [self logDevicePort:port allowed:found reason:reason verifiedPorts:verified];
+            }];
+            if (status == CEDeviceRequestPending) return NEFilterNewFlowVerdict.pauseVerdict;
+            [self logDevicePort:port allowed:NO reason:status == CEDeviceRequestBusy ? @"lookup_busy" : @"no_trusted_host" verifiedPorts:@[]];
+        }
+        return NEFilterNewFlowVerdict.dropVerdict;
+    }
     if (!dedicated) return NEFilterNewFlowVerdict.allowVerdict;
     // Only a listener belonging to this product reserves the port for Claude
     // and the signed launcher's diagnostics. Other applications keep their own listeners.

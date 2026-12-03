@@ -1,4 +1,5 @@
 #import "EgressPolicy.h"
+#import <arpa/inet.h>
 #import <netinet/in.h>
 #import <libproc.h>
 #import <bsm/libbsm.h>
@@ -29,6 +30,103 @@ BOOL CEPermitGateClient(BOOL managed, BOOL trustedListener) {
     // At the dedicated endpoint each side must belong to the same group.
     // When another app owns that port, its ordinary clients keep working.
     return managed ? trustedListener : !trustedListener;
+}
+
+BOOL CEIsAppleDeviceControl(NSData *sourceProcess, uid_t owner) {
+    if (sourceProcess.length != sizeof(audit_token_t)) return NO;
+    audit_token_t token;
+    [sourceProcess getBytes:&token length:sizeof(token)];
+    if (audit_token_to_euid(token) != owner) return NO;
+
+    // Validate the live socket creator. xcrun's devicectl wrapper is a shell script.
+    static SecRequirementRef requirement = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        SecRequirementCreateWithString(CFSTR("anchor apple and identifier \"com.apple.CoreDevice.devicectl\""),
+                                       kSecCSDefaultFlags, &requirement);
+    });
+    if (!requirement) return NO;
+    NSDictionary *attributes = @{(__bridge NSString *)kSecGuestAttributeAudit: sourceProcess};
+    SecCodeRef process = NULL;
+    if (SecCodeCopyGuestWithAttributes(NULL, (__bridge CFDictionaryRef)attributes,
+                                       kSecCSDefaultFlags, &process) != errSecSuccess) return NO;
+    OSStatus result = SecCodeCheckValidity(process, kSecCSDefaultFlags, requirement);
+    CFRelease(process);
+    return result == errSecSuccess;
+}
+
+static BOOL deviceAddress(NSString *text, struct in6_addr *address) {
+    if (![text isKindOfClass:NSString.class] || !text.length || text.length >= INET6_ADDRSTRLEN) return NO;
+    const char *literal = text.UTF8String;
+    return literal && strlen(literal) == text.length && inet_pton(AF_INET6, literal, address) == 1 &&
+           address->s6_addr[0] == 0xfd; // CoreDevice locally assigned ULA, never mapped IPv4 or public IPv6.
+}
+
+static int devicePort(NSString *text) {
+    if (![text isKindOfClass:NSString.class] || !text.length || text.length > 5) return 0;
+    int result = 0;
+    for (NSUInteger index = 0; index < text.length; index++) {
+        unichar digit = [text characterAtIndex:index];
+        if (digit < '0' || digit > '9') return 0;
+        result = result * 10 + digit - '0';
+    }
+    return result <= UINT16_MAX ? result : 0;
+}
+
+BOOL CEDeviceSocketCandidate(NSString *address, NSString *port, int family, int type, int proto) {
+    struct in6_addr ip;
+    return family == AF_INET6 && type == SOCK_STREAM && (proto == 0 || proto == IPPROTO_TCP) &&
+           deviceAddress(address, &ip) && devicePort(port) != 0;
+}
+
+static NSArray<NSNumber *> *verifiedDevicePorts(NSString *address, NSData *snapshot) {
+    struct in6_addr targetIP;
+    if (!deviceAddress(address, &targetIP) || ![snapshot isKindOfClass:NSData.class] ||
+        !snapshot.length || snapshot.length > 64 * 1024) return @[];
+    id entries = [NSJSONSerialization JSONObjectWithData:snapshot options:0 error:nil];
+    if (![entries isKindOfClass:NSArray.class] || [entries count] > 128) return @[];
+    NSMutableSet<NSNumber *> *result = [NSMutableSet set];
+    for (id entry in entries) {
+        if (![entry isKindOfClass:NSDictionary.class]) continue;
+        struct in6_addr deviceIP;
+        if (!deviceAddress(entry[@"address"], &deviceIP) || memcmp(&targetIP, &deviceIP, sizeof(deviceIP))) continue;
+        NSArray *ports = entry[@"ports"];
+        if (![ports isKindOfClass:NSArray.class] || ports.count > 256) continue;
+        for (id value in ports) {
+            if ([value isKindOfClass:NSNumber.class] &&
+                CFGetTypeID((__bridge CFTypeRef)value) == CFNumberGetTypeID() &&
+                !CFNumberIsFloatType((__bridge CFNumberRef)value) &&
+                [value compare:@1] != NSOrderedAscending && [value compare:@(UINT16_MAX)] != NSOrderedDescending)
+                [result addObject:@([value unsignedShortValue])];
+        }
+    }
+    return [result.allObjects sortedArrayUsingSelector:@selector(compare:)];
+}
+
+BOOL CEDeviceEndpointListed(NSString *address, NSString *port, NSData *snapshot, NSArray<NSNumber *> **verified, NSString **reason) {
+    NSArray<NSNumber *> *ports = verifiedDevicePorts(address, snapshot);
+    BOOL found = [ports containsObject:@(devicePort(port))];
+    if (verified) *verified = ports;
+    if (reason) {
+        if (found) *reason = @"matched_service";
+        else if (!snapshot) *reason = @"no_reply_or_timeout";
+        else if (!ports.count) *reason = @"device_or_service_unverified";
+        else *reason = @"port_not_listed";
+    }
+    return found;
+}
+
+BOOL CEShouldRecordDeviceDecision(NSCache<NSNumber *, NSDictionary *> *recent, uint16_t port,
+                                  BOOL allowed, NSString *reason, NSArray<NSNumber *> *verifiedPorts, uint64_t now) {
+    NSNumber *key = @(port);
+    @synchronized (recent) {
+        NSDictionary *last = [recent objectForKey:key];
+        if ([last[@"reason"] isEqual:reason] && [last[@"allowed"] boolValue] == allowed &&
+            [last[@"ports"] isEqual:verifiedPorts] && now - [last[@"time"] unsignedLongLongValue] < 30 * NSEC_PER_SEC) return NO;
+        [recent setObject:@{@"time":@(now), @"allowed":@(allowed), @"reason":reason, @"ports":[verifiedPorts copy]}
+                   forKey:key];
+    }
+    return YES;
 }
 
 static BOOL isSignedClaude(NSData *token) {

@@ -6,6 +6,7 @@ final class EntryFirewall: NSObject, OSSystemExtensionRequestDelegate {
     private let identifier = (Bundle.main.bundleIdentifier ?? "io.github.sixiaohanle.claude-entry") + ".firewall"
     private let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
     private let manager = NEFilterManager.shared()
+    private let deviceResolver = AppleDeviceResolver()
     private let defaults = UserDefaults.standard
     private let pausedKey = "firewall.manuallyDisabled"
     private let activationKey = "firewall.lastActivation"
@@ -21,6 +22,18 @@ final class EntryFirewall: NSObject, OSSystemExtensionRequestDelegate {
     private var monitor: Timer?
     private var rescan = false
     var report: (String) -> Void = { _ in }
+
+    @objc func revealDeviceDebugLog() {
+        let url = DeviceDebugLog.logURL
+        if FileManager.default.fileExists(atPath: url.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } else {
+            let alert = NSAlert()
+            alert.messageText = "尚无真机调试日志"
+            alert.informativeText = "从 Claude 发起苹果真机调试后，可以在这里查看端口和放行结果。"
+            alert.runModal()
+        }
+    }
 
     func start() {
         guard !observing else { return }
@@ -169,6 +182,7 @@ final class EntryFirewall: NSObject, OSSystemExtensionRequestDelegate {
 
     private func finish(_ message: String, ready: Bool = false) {
         self.ready = ready
+        deviceResolver.setAvailable(ready)
         installations = discovered
         busy = false
         report(message)

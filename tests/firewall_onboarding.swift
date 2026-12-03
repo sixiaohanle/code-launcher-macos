@@ -2,7 +2,54 @@ import Foundation
 
 @main
 struct FirewallOnboardingChecks {
+    static func checkPhysicalDeviceDiscovery() throws {
+        let hardware = ["deviceType": "iPhone", "platform": "iOS", "reality": "physical", "udid": "test-device"]
+        let software: [String: Any] = ["developerModeStatus": "enabled", "ddiServicesAvailable": true]
+        let connection = ["transportType": "wired", "pairingState": "paired", "tunnelState": "connected",
+                          "tunnelIPAddress": "fd12:3456:0:0:0:0:0:7"]
+        func inventory(_ h: [String: String], _ s: [String: Any], _ c: [String: String]) throws -> [String] {
+            let device: [String: Any] = ["identifier": "78511111-2222-4333-8444-555555555555", "hardwareProperties": h,
+                                         "deviceProperties": s, "connectionProperties": c]
+            let data = try JSONSerialization.data(withJSONObject: ["result": ["devices": [device]]])
+            return AppleDeviceInventory.devices(data).map(\.address)
+        }
+        let wired = try inventory(hardware, software, connection)
+        let wireless = try inventory(hardware, software, connection.merging(["transportType": "localNetwork"]) { $1 })
+        precondition(wired == ["fd12:3456::7"] && wireless == wired)
+        for change in [["transportType": "sameMachine"], ["pairingState": "unpaired"],
+                       ["tunnelState": "disconnected"], ["tunnelIPAddress": "2001:db8::7"],
+                       ["tunnelIPAddress": "phone.local"]] {
+            let endpoints = try inventory(hardware, software, connection.merging(change) { $1 })
+            precondition(endpoints.isEmpty)
+        }
+        for change in [["reality": "virtual"], ["platform": "macOS"]] {
+            let endpoints = try inventory(hardware.merging(change) { $1 }, software, connection)
+            precondition(endpoints.isEmpty)
+        }
+        let disabled = try inventory(hardware, ["developerModeStatus": "disabled", "ddiServicesAvailable": true], connection)
+        precondition(disabled.isEmpty)
+        let show = "\tState: connected (connectable)\n\t\tUniqueDeviceID => test-device\n\t\tInterfaceName => utun7\n\t\tcom.apple.coredevice.appservice"
+        precondition(AppleDeviceInventory.deviceInterface(show, udid: "test-device") == "utun7")
+        precondition(AppleDeviceInventory.deviceInterface(show, udid: "other-device") == nil)
+        precondition(AppleDeviceInventory.deviceInterface(show.replacingOccurrences(of: "appservice", with: "other"), udid: "test-device") == nil)
+    }
+
     static func main() throws {
+        let deviceLog = AppleDeviceLog()
+        precondition(deviceLog.shouldRecord(.verified(interface: "utun7", port: 50123), at: 100))
+        precondition(!deviceLog.shouldRecord(.verified(interface: "utun7", port: 50123), at: 129))
+        precondition(deviceLog.shouldRecord(.verified(interface: "utun7", port: 50124), at: 129))
+        precondition(deviceLog.shouldRecord(.verified(interface: "utun7", port: 50123), at: 130))
+        precondition(deviceLog.shouldRecord(.denied(.wrongInterface), at: 131))
+        precondition(AppleDeviceLog.decodePorts(Data("[1,65535]".utf8)) == [1,65535])
+        for invalid in ["[0]", "[65536]", "[true]", "[5.5]", "[\"50123\"]", "{}", "[1e100]"] {
+            precondition(AppleDeviceLog.decodePorts(Data(invalid.utf8)) == nil)
+        }
+        var deviceEvents: [AppleDeviceEvent] = []
+        let expired = AppleDeviceInventory.snapshot(address: "fd12::1", by: .now() - 1) { deviceEvents.append($0) }
+        precondition(deviceEvents == [.denied(.timedOut)] && expired == Data("[]".utf8))
+
+        try checkPhysicalDeviceDiscovery()
         func step(found: Bool = true, paused: Bool = false, running: Bool = false,
                   active: Bool = false, waiting: Bool = false, configured: Bool = false,
                   tried: Bool = false, saved: Bool = false) -> FirewallStep {

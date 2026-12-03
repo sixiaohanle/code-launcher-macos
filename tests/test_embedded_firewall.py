@@ -36,6 +36,7 @@ class EmbeddedFirewallTests(unittest.TestCase):
             portable = PROJECT / "src/portable"
             subprocess.run(["xcrun", "swiftc", "-swift-version", "5", "-module-cache-path", str(PROJECT / "build/module-cache"),
                             str(PROJECT / "src/desktop/ClaudeDiscovery.swift"), str(PROJECT / "src/desktop/EntryFirewall.swift"),
+                            str(PROJECT / "src/desktop/AppleDeviceResolver.swift"), str(PROJECT / "src/desktop/DeviceDebugLog.swift"),
                             str(PROJECT / "src/desktop/PublicDesktopEntry.swift"), str(PROJECT / "src/desktop/FirewallProbe.swift"), str(portable / "LauncherSupport.swift"),
                             str(portable / "ProxyGate.swift"), str(PROJECT / "tests/firewall_onboarding.swift"),
                             "-o", str(tool)], check=True)
@@ -43,6 +44,29 @@ class EmbeddedFirewallTests(unittest.TestCase):
             if Path("/Applications/Claude.app").is_dir():
                 args.append("/Applications/Claude.app")
             subprocess.run(args, check=True, timeout=35)
+
+    def test_device_resolver_xpc_round_trip(self):
+        build = PROJECT / "build"
+        with tempfile.TemporaryDirectory(dir=build) as temporary:
+            obj = Path(temporary) / "peer.o"
+            executable = Path(temporary) / "xpc-check"
+            subprocess.run(["xcrun", "clang", "-fobjc-arc", "-I", str(PROJECT / "src/desktop/firewall"),
+                            "-c", str(PROJECT / "tests/firewall_device_xpc.m"), "-o", str(obj)], check=True)
+            subprocess.run(["xcrun", "swiftc", "-parse-as-library", "-swift-version", "5",
+                            "-module-cache-path", str(build / "module-cache"),
+                            str(PROJECT / "src/desktop/AppleDeviceResolver.swift"), str(PROJECT / "src/desktop/DeviceDebugLog.swift"),
+                            str(PROJECT / "tests/firewall_device_xpc.swift"),
+                            str(obj), "-framework", "Security", "-o", str(executable)], check=True)
+            subprocess.run([str(executable)], check=True, timeout=15)
+
+    def test_private_device_log_files(self):
+        build = PROJECT / "build"
+        with tempfile.TemporaryDirectory(dir=build) as temporary:
+            executable = Path(temporary) / "log-check"
+            subprocess.run(["xcrun", "swiftc", "-swift-version", "5", "-module-cache-path", str(build / "module-cache"),
+                            str(PROJECT / "src/desktop/DeviceDebugLog.swift"), str(PROJECT / "tests/device_debug_log.swift"),
+                            "-o", str(executable)], check=True)
+            subprocess.run([str(executable)], check=True, timeout=20)
 
     def test_gate_identity_and_live_socket_ownership(self):
         with tempfile.TemporaryDirectory(dir=PROJECT / "build") as temporary:

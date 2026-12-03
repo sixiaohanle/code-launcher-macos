@@ -8,7 +8,7 @@ settings:
     CODE_SIGN_STYLE: Automatic
     ENABLE_HARDENED_RUNTIME: YES
     MARKETING_VERSION: "1.3"
-    CURRENT_PROJECT_VERSION: 18
+    CURRENT_PROJECT_VERSION: 21
     SWIFT_VERSION: "5.0"
     CLANG_ENABLE_OBJC_ARC: YES
     # Development builds and Developer ID exports use different NE entitlement values.
@@ -22,6 +22,8 @@ targets:
     sources:
       - src/desktop/main.swift
       - src/desktop/EntryFirewall.swift
+      - src/desktop/AppleDeviceResolver.swift
+      - src/desktop/DeviceDebugLog.swift
       - src/desktop/FirewallProbe.swift
       - src/desktop/ClaudeDiscovery.swift
       - src/desktop/PublicDesktopEntry.swift
@@ -56,6 +58,7 @@ targets:
       - src/desktop/firewall/main.m
       - src/desktop/firewall/FilterDataProvider.m
       - src/desktop/firewall/EgressPolicy.m
+      - src/desktop/firewall/DeviceFlowResolver.m
       - src/desktop/firewall/GateListener.m
     dependencies:
       - sdk: NetworkExtension.framework
