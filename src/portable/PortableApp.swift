@@ -9,7 +9,7 @@ private struct LaunchSettings: Equatable {
 
 private struct CheckedLaunch {
     let settings: LaunchSettings
-    let date: Date
+    let checkedAt: ContinuousClock.Instant
     let id = UUID()
 }
 
@@ -31,6 +31,7 @@ final class LauncherModel: ObservableObject {
 
     private let preferences = UserDefaults.standard
     private var gate: ProxyGate?
+    private var gateID: UUID?
     private var local: LocalProxy?
     private var gateProfile: ProxyProfile?
     private var terminalSettings: LaunchSettings?
@@ -124,7 +125,7 @@ final class LauncherModel: ObservableObject {
                             try LauncherSupport.measure(local, expected: profile.expectedIP, checkAPI: true)
                         }.value
                     }
-                    let receipt = CheckedLaunch(settings: current, date: Date())
+                    let receipt = CheckedLaunch(settings: current, checkedAt: ContinuousClock().now)
                     checked = receipt
                     status = current.proxy.map { "\(version) · 实测出口 \($0.expectedIP)。等待手动确认。" }
                         ?? "\(version) · 使用当前网络。等待手动确认。"
@@ -141,11 +142,16 @@ final class LauncherModel: ObservableObject {
     }
 
     private func localProxy(for profile: ProxyProfile) async throws -> LocalProxy {
-        if gateProfile == profile, let local { return local }
+        if gateProfile == profile, let local, gate?.isListening == true { return local }
+        guard !hasProtectedTerminal else {
+            throw LauncherError.message("旧终端的专用代理已停止。请先结束专用会话，再重新检查。")
+        }
         releaseGate()
+        let candidateID = UUID()
         let candidate = ProxyGate(profile: profile) { [weak self] in
             Task { @MainActor in
-                guard let self, self.connected else { return }
+                guard let self, self.gateID == candidateID, self.connected,
+                      self.gate?.isAuthorized == false else { return }
                 self.disconnect(message: "出口验证已过期。专用通道已阻断，终端保留。")
             }
         }
@@ -154,6 +160,7 @@ final class LauncherModel: ObservableObject {
                 candidate.start { continuation.resume(with: $0) }
             }
             gate = candidate
+            gateID = candidateID
             local = endpoint
             gateProfile = profile
             return endpoint
@@ -168,7 +175,7 @@ final class LauncherModel: ObservableObject {
         checked = nil
         do {
             let current = try settings()
-            guard current == receipt.settings, (0..<60).contains(Date().timeIntervalSince(receipt.date)) else {
+            guard current == receipt.settings, receipt.checkedAt.duration(to: ContinuousClock().now) < .seconds(60) else {
                 throw LauncherError.message("设置已变更或结果已过期，请重新检查。")
             }
             busy = true
@@ -180,23 +187,26 @@ final class LauncherModel: ObservableObject {
                         let proof = try await Task.detached {
                             try LauncherSupport.measure(local, expected: profile.expectedIP, checkAPI: false)
                         }.value
-                        gate.authorize(at: proof)
+                        guard gate.authorize(at: proof) else {
+                            throw LauncherError.message("出口验证已失效。专用通道已阻断，请重新检查。")
+                        }
                         connected = true
+                        startMonitor(gate: gate, local: local, profile: profile)
                         if !hasProtectedTerminal {
                             try await openTerminal(current, local: local)
                             terminalSettings = current
                             hasProtectedTerminal = true
                         }
-                        startMonitor(local: local, profile: profile)
+                        guard connected, gate.isAuthorized else {
+                            throw LauncherError.message("出口验证已失效。专用通道已阻断，终端保留。")
+                        }
                         status = "专用通道已放行 · \(profile.expectedIP)。使用期间请保持入口打开。"
                     } else {
                         try await openTerminal(current, local: nil)
                         status = "已在终端启动 Claude Code，使用当前网络。"
                     }
                 } catch {
-                    gate?.block()
-                    connected = false
-                    status = error.localizedDescription
+                    disconnect(message: error.localizedDescription)
                 }
                 busy = false
             }
@@ -217,7 +227,7 @@ final class LauncherModel: ObservableObject {
         }
     }
 
-    private func startMonitor(local: LocalProxy, profile: ProxyProfile) {
+    private func startMonitor(gate: ProxyGate, local: LocalProxy, profile: ProxyProfile) {
         monitor?.cancel()
         monitor = Task {
             while !Task.isCancelled {
@@ -226,10 +236,13 @@ final class LauncherModel: ObservableObject {
                     let proof = try await Task.detached {
                         try LauncherSupport.measure(local, expected: profile.expectedIP, checkAPI: false)
                     }.value
-                    guard !Task.isCancelled, connected else { return }
-                    gate?.authorize(at: proof)
+                    guard !Task.isCancelled, connected, self.gate === gate else { return }
+                    guard gate.authorize(at: proof, renewing: true) else {
+                        disconnect(message: "出口验证已失效。专用通道已阻断，终端保留。请重新检查。")
+                        return
+                    }
                 } catch {
-                    if !Task.isCancelled {
+                    if !Task.isCancelled, self.gate === gate {
                         disconnect(message: error.localizedDescription + " 专用通道已阻断，终端保留。")
                     }
                     return
@@ -257,6 +270,7 @@ final class LauncherModel: ObservableObject {
     private func releaseGate() {
         gate?.stop()
         gate = nil
+        gateID = nil
         local = nil
         gateProfile = nil
     }
@@ -334,7 +348,7 @@ private struct LauncherView: View {
                             Text("预期出口  \(hiddenExitText)").monospacedDigit()
                             Text("点击眼睛查看或编辑线路。").font(.caption).foregroundStyle(.secondary)
                         }
-                        Text("专用线路只保护遵循代理设置的 HTTPS 连接。登录前请单独配置浏览器代理，并在该浏览器中核对出口，详见执行文档。")
+                        Text("登录前请在专用浏览器单独核对出口、DNS 和断线保护，详见执行文档。此处的检查只覆盖启动器的 HTTPS 代理。")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }.padding(8)

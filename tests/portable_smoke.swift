@@ -71,6 +71,7 @@ struct PortableSmoke {
     static func serve(port: String) throws {
         let profile = try ProxyProfile(address: "http://127.0.0.1:" + port, expectedIP: "203.0.113.9", username: "user", password: "pass")
         let gate = ProxyGate(profile: profile) {}
+        precondition(!gate.authorize(at: ContinuousClock().now))
         gate.start { result in
             guard case .success(let endpoint) = result else {
                 print("error:", result)
@@ -80,14 +81,21 @@ struct PortableSmoke {
             print(endpoint.port, endpoint.probeKey, endpoint.sessionKey)
             fflush(stdout)
             DispatchQueue.global().async {
+                let clock = ContinuousClock()
                 while let line = readLine() {
+                    let result: Bool
                     switch line {
-                    case "enable": gate.authorize(at: Date())
-                    case "expired": gate.authorize(at: Date(timeIntervalSinceNow: -31))
-                    case "block": gate.block()
+                    case "enable": result = gate.authorize(at: clock.now)
+                    case "renew": result = gate.authorize(at: clock.now, renewing: true)
+                    case "near-expiry": result = gate.authorize(at: clock.now.advanced(by: .seconds(-27)))
+                    case "expired": result = gate.authorize(at: clock.now.advanced(by: .seconds(-31)))
+                    case "future": result = gate.authorize(at: clock.now.advanced(by: .seconds(60)))
+                    case "status": result = gate.isAuthorized
+                    case "block": gate.block(); result = true
+                    case "stop": gate.stop(); result = true
                     default: gate.stop(); exit(0)
                     }
-                    print("ok")
+                    print(result ? "ok" : "blocked")
                     fflush(stdout)
                 }
                 gate.stop()

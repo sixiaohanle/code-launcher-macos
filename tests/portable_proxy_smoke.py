@@ -16,7 +16,11 @@ class Proxy(socketserver.StreamRequestHandler):
         while line := self.rfile.readline().strip():
             key, value = line.split(b":", 1)
             headers[key.lower()] = value.strip()
-        assert request == b"CONNECT test.example:443 HTTP/1.1", request
+        assert request in (
+            b"CONNECT test.example:443 HTTP/1.1",
+            b"CONNECT www.cloudflare.com:443 HTTP/1.1",
+            b"CONNECT api.anthropic.com:443 HTTP/1.1",
+        ), request
         assert headers[b"proxy-authorization"] == b"Basic dXNlcjpwYXNz"
         self.wfile.write(b"HTTP/1.1 200 OK\r\n\r\n")
         while data := self.rfile.read1(4096):
@@ -36,10 +40,11 @@ def check_gate(binary):
                     assert len(endpoint) == 3 and endpoint[0].isdigit(), endpoint
                     port, probe_key, session_key = endpoint
 
-                    def control(command):
+                    def control(command, expected="ok"):
                         app.stdin.write(command + "\n")
                         app.stdin.flush()
-                        assert app.stdout.readline().strip() == "ok"
+                        result = app.stdout.readline().strip()
+                        assert result == expected, (command, result)
 
                     def open_tunnel(user, key, status, host="test.example"):
                         conn = socket.create_connection(("127.0.0.1", int(port)), timeout=5)
@@ -62,10 +67,22 @@ def check_gate(binary):
 
                     with open_tunnel("", "", 403), open_tunnel("session", session_key, 403):
                         pass
-                    with open_tunnel("probe", probe_key, 200) as conn:
-                        conn.sendall(b"probe-data")
-                        assert conn.recv(32) == b"probe-data"
+                    control("status", "blocked")
+                    control("future", "blocked")
+                    with proxy.arrival_lock:
+                        arrivals = proxy.arrivals
+                    for host in ("test.example", "www.cloudflare.com.test.example", "www.cloudflare.com."):
+                        with open_tunnel("probe", probe_key, 403, host):
+                            pass
+                    with proxy.arrival_lock:
+                        assert proxy.arrivals == arrivals, "A disallowed probe opened an upstream socket"
+                    for host in ("www.cloudflare.com", "api.anthropic.com"):
+                        with open_tunnel("probe", probe_key, 200, host) as conn:
+                            conn.sendall(b"probe-data")
+                            assert conn.recv(32) == b"probe-data"
                     control("enable")
+                    control("status")
+                    control("renew")
                     with proxy.arrival_lock:
                         arrivals = proxy.arrivals
                     for user, key in (("probe", probe_key), ("session", session_key)):
@@ -78,19 +95,34 @@ def check_gate(binary):
                                 pass
                     with proxy.arrival_lock:
                         assert proxy.arrivals == arrivals, "A blocked target opened an upstream socket"
-                    with open_tunnel("session", session_key, 200) as conn:
+                    with open_tunnel("session", session_key, 200) as conn, \
+                         open_tunnel("probe", probe_key, 200, "www.cloudflare.com") as probe:
                         conn.sendall(b"session-data")
                         assert conn.recv(32) == b"session-data"
                         control("block")
                         assert conn.recv(32) == b""
+                        assert probe.recv(32) == b""
+                    control("renew", "blocked")
+                    control("status", "blocked")
                     with open_tunnel("session", session_key, 403):
                         pass
                     control("enable")
                     with open_tunnel("session", session_key, 200) as conn:
-                        control("expired")
+                        control("expired", "blocked")
                         assert conn.recv(32) == b""
+                    control("near-expiry")
+                    with open_tunnel("session", session_key, 200) as conn, \
+                         open_tunnel("probe", probe_key, 200, "api.anthropic.com") as probe:
+                        assert conn.recv(32) == b""
+                        assert probe.recv(32) == b""
+                    control("renew", "blocked")
+                    control("status", "blocked")
                     with open_tunnel("session", session_key, 403):
                         pass
+                    control("enable")
+                    control("stop")
+                    control("enable", "blocked")
+                    control("status", "blocked")
                     print("Loopback gate checks passed")
                 finally:
                     app.stdin.close()
