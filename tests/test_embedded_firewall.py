@@ -37,7 +37,8 @@ class EmbeddedFirewallTests(unittest.TestCase):
             subprocess.run(["xcrun", "swiftc", "-swift-version", "5", "-module-cache-path", str(PROJECT / "build/module-cache"),
                             str(PROJECT / "src/desktop/ClaudeDiscovery.swift"), str(PROJECT / "src/desktop/EntryFirewall.swift"),
                             str(PROJECT / "src/desktop/AppleDeviceResolver.swift"), str(PROJECT / "src/desktop/DeviceDebugLog.swift"),
-                            str(PROJECT / "src/desktop/PublicDesktopEntry.swift"), str(PROJECT / "src/desktop/FirewallProbe.swift"), str(portable / "LauncherSupport.swift"),
+                            str(PROJECT / "src/desktop/PublicDesktopEntry.swift"), str(PROJECT / "src/desktop/DesktopWindow.swift"),
+                            str(PROJECT / "src/desktop/DesktopDNS.swift"), str(PROJECT / "src/desktop/FirewallProbe.swift"), str(portable / "LauncherSupport.swift"),
                             str(portable / "ProxyGate.swift"), str(PROJECT / "tests/firewall_onboarding.swift"),
                             "-o", str(tool)], check=True)
             args = [str(tool)]

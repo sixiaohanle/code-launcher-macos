@@ -9,6 +9,8 @@ struct DesktopRoute: Codable, Equatable {
     let expectedIPv4: String
     let tlsServerName: String?
     let username: String?
+    let referenceTimeZone: String?
+    let verifyDNS: Bool?
 
     private static func publicIPv4(_ value: String) -> Bool {
         let parts = value.split(separator: ".", omittingEmptySubsequences: false)
@@ -28,6 +30,7 @@ struct DesktopRoute: Codable, Equatable {
                       name.utf8.allSatisfy { (65...90).contains($0) || (97...122).contains($0) ||
                           (48...57).contains($0) || $0 == 45 || $0 == 46 } && ResidentialTarget.allows(name)
               }) ?? true,
+              route.referenceTimeZone.map({ TimeZone(identifier: $0) != nil }) ?? true,
               !(route.username ?? "").contains(":") else {
             throw LauncherError.message("请填写专用 HTTPS 代理的公网 IPv4、端口和预期公网出口。")
         }
@@ -89,11 +92,11 @@ struct DesktopRoute: Codable, Equatable {
 final class PublicDesktopEntry: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let firewall = EntryFirewall()
     private let network = NWPathMonitor()
-    private let protection = NSTextField(wrappingLabelWithString: "正在识别 Claude 桌面端…")
-    private let state = NSTextField(wrappingLabelWithString: "")
-    private let connect = NSButton(title: "检查专线", target: nil, action: nil)
-    private let cancel = NSButton(title: "断开", target: nil, action: nil)
-    private var window: NSWindow!
+    private let window = DesktopWindow()
+    private var state: NSTextField { window.detail }
+    private var connect: NSButton { window.connect }
+    private var cancel: NSButton { window.disconnect }
+    private var confirmationTimer: Timer?
     private var gate: ProxyGate?
     private var generation = UUID()
     private var pending = false
@@ -103,6 +106,7 @@ final class PublicDesktopEntry: NSObject, NSApplicationDelegate, NSWindowDelegat
     private var recheck: Timer?
     private var proxy: LocalProxy?
     private var route: DesktopRoute?
+    private var lastDNS: ContinuousClock.Instant?
     private var configuredFile: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Claude专用入口/route.json")
     }
@@ -119,25 +123,15 @@ final class PublicDesktopEntry: NSObject, NSApplicationDelegate, NSWindowDelegat
         actions.addItem(withTitle: "退出专用入口", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         NSApp.mainMenu = menu
 
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 226),
-                          styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
-        window.title = "Claude 专用入口"; window.delegate = self; window.isReleasedWhenClosed = false
-        let choose = NSButton(title: "导入线路…", target: self, action: #selector(importRoute))
+        window.delegate = self
+        window.importRoute.target = self; window.importRoute.action = #selector(importRoute)
         connect.target = self; connect.action = #selector(enter)
         cancel.target = self; cancel.action = #selector(disconnect)
-        let buttons = NSStackView(views: [choose, connect, cancel])
-        let title = NSTextField(labelWithString: "Claude 桌面端"); title.font = .systemFont(ofSize: 21, weight: .semibold)
-        let stack = NSStackView(views: [title, protection, state, buttons])
-        stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 12
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        let view = window.contentView!; view.addSubview(stack)
-        NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
-            stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24), stack.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-            protection.widthAnchor.constraint(equalTo: stack.widthAnchor), state.widthAnchor.constraint(equalTo: stack.widthAnchor)])
+        showRoute(try? DesktopRoute.read(from: configuredFile))
         state.stringValue = FileManager.default.fileExists(atPath: configuredFile.path) ? "可以检查已保存的专用线路。" : "首次使用请导入自己的 HTTPS 代理与预期出口 IP。"
         firewall.report = { [weak self] text in
             guard let self else { return }
-            self.protection.stringValue = text
+            self.window.protection.stringValue = "禁止绕行：" + text
             if self.gate != nil && !self.firewall.ready { self.stop("系统保护尚未就绪，专线已关闭。") }
         }
         network.start(queue: DispatchQueue(label: "claudeentry.interfaces"))
@@ -145,7 +139,21 @@ final class PublicDesktopEntry: NSObject, NSApplicationDelegate, NSWindowDelegat
         firewall.start()
     }
 
-    func applicationDidBecomeActive(_ notification: Notification) { firewall.refresh() }
+    func applicationDidBecomeActive(_ notification: Notification) {
+        firewall.refresh()
+        showRoute(route ?? (try? DesktopRoute.read(from: configuredFile)))
+    }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        window.makeKeyAndOrderFront(nil)
+        return true
+    }
+
+    private func showRoute(_ route: DesktopRoute?) {
+        window.showExpected(route?.expectedIPv4, timeZone: route?.referenceTimeZone)
+        if gate == nil {
+            window.dns.stringValue = route?.verifyDNS == true ? "DNS 出口：等待检查" : "DNS 出口：未启用检测"
+        }
+    }
     func applicationWillTerminate(_ notification: Notification) { stop(""); network.cancel() }
     func windowShouldClose(_ sender: NSWindow) -> Bool { NSApp.terminate(nil); return false }
     @objc private func retry() { firewall.setEnabled(true) }
@@ -166,6 +174,7 @@ final class PublicDesktopEntry: NSObject, NSApplicationDelegate, NSWindowDelegat
             let folder = configuredFile.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try JSONEncoder().encode(value).write(to: configuredFile, options: .atomic)
+            showRoute(value)
             state.stringValue = "已保存线路，可以检查专线。"
         } catch { state.stringValue = error.localizedDescription }
     }
@@ -175,13 +184,25 @@ final class PublicDesktopEntry: NSObject, NSApplicationDelegate, NSWindowDelegat
     private func stop(_ message: String) {
         generation = UUID()
         recheck?.invalidate(); recheck = nil
+        confirmationTimer?.invalidate(); confirmationTimer = nil
+        lastDNS = nil
         gate?.stop(); gate = nil; route = nil; proxy = nil
         approvedUntil = nil; pending = false; session = false; checking = false
-        connect.isEnabled = true; connect.title = "检查专线"; state.stringValue = message
+        connect.isEnabled = true; connect.title = "检查网络"; state.stringValue = message
+        window.status.stringValue = "尚未进入"
+        window.measured.stringValue = "专用出口：尚未确认"
+        window.check.stringValue = "进入检查：等待开始"
+        window.check.textColor = .labelColor
+        window.checked.stringValue = "每次进入前重新检查，只通过专用通道检测。"
+        showRoute(try? DesktopRoute.read(from: configuredFile))
     }
 
     @objc private func enter() {
-        guard !checking, !session else { return }
+        if session {
+            ClaudeDiscovery.running.first?.activate()
+            return
+        }
+        guard !checking else { return }
         checking = true; connect.isEnabled = false
         let current = generation
         firewall.checkBeforeEntry { [weak self] ready in
@@ -202,10 +223,13 @@ final class PublicDesktopEntry: NSObject, NSApplicationDelegate, NSWindowDelegat
                     let password = try route.proxyPassword()
                     guard self.generation == current, self.checking, self.firewall.ready else { return }
                     let profile = try route.profile(password: password, interface: interface)
-                    let candidate = ProxyGate(profile: profile, allowBrowser: true, listenPort: 19199) { [weak self] in
+                    let candidate = ProxyGate(profile: profile, allowBrowser: true, allowDNSProbe: route.verifyDNS == true, listenPort: 19199) { [weak self] in
                         if self?.generation == current && self?.gate?.isAuthorized == false { self?.stop("出口验证已过期，专线已关闭。") }
                     }
                     self.gate = candidate; self.route = route
+                    self.showRoute(route)
+                    self.window.status.stringValue = "正在检查"
+                    self.window.check.stringValue = "进入检查：核对专用出口…"
                     self.state.stringValue = "正在用专线核对出口…"
                     candidate.start { result in
                         guard self.gate === candidate else { return }
@@ -222,18 +246,30 @@ final class PublicDesktopEntry: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     private func check(_ candidate: ProxyGate, _ local: LocalProxy, _ route: DesktopRoute, launch: String?) {
         let renewing = session
+        let needsDNS = route.verifyDNS == true && (!renewing || lastDNS.map { $0.duration(to: .now) >= .seconds(300) } ?? true)
+        if needsDNS { window.dns.stringValue = "DNS 出口：正在检测…" }
         DispatchQueue.global(qos: .userInitiated).async {
             let result = Result {
                 if let app = launch, !ClaudeDiscovery.official(URL(fileURLWithPath: app), verifyResources: true) {
                     throw LauncherError.message("Claude 签名或应用资源校验失败。")
                 }
                 try FirewallProbe.verify()
-                return try LauncherSupport.measure(local, expected: route.expectedIPv4, checkAPI: !renewing)
+                let dns = needsDNS ? try DesktopDNS.check(local, expected: route.expectedIPv4) : nil
+                let verified = try LauncherSupport.measure(local, expected: route.expectedIPv4, checkAPI: !renewing)
+                return (verified, dns)
             }
             DispatchQueue.main.async {
                 guard self.gate === candidate else { return }
                 do {
-                    let verified = try result.get()
+                    let (verified, dns) = try result.get()
+                    if let dns {
+                        self.lastDNS = .now
+                        self.window.dns.stringValue = "DNS 出口：" + dns.joined(separator: "、")
+                    }
+                    self.window.measured.stringValue = "专用实测：" + route.expectedIPv4
+                    self.window.check.stringValue = "进入检查：已通过"
+                    self.window.check.textColor = .systemGreen
+                    self.window.checked.stringValue = "最近实测 " + Date().formatted(date: .omitted, time: .standard)
                     guard self.firewall.ready else { throw LauncherError.message("系统保护状态发生变化，已阻止进入。") }
                     if let app = launch {
                         guard let deadline = self.approvedUntil, ContinuousClock().now < deadline,
@@ -245,7 +281,10 @@ final class PublicDesktopEntry: NSObject, NSApplicationDelegate, NSWindowDelegat
                         guard candidate.authorize(at: verified, renewing: renewing) else { throw LauncherError.message("出口验证已过期。") }
                     }
                     if let app = launch {
-                        self.session = true; self.pending = false; self.connect.title = "已连接"
+                        self.session = true; self.pending = false
+                        self.confirmationTimer?.invalidate(); self.confirmationTimer = nil
+                        self.window.status.stringValue = "通道已连接"
+                        self.connect.title = "打开 Claude 窗口"; self.connect.isEnabled = true
                         let config = NSWorkspace.OpenConfiguration()
                         config.arguments = ["--proxy-server=http://127.0.0.1:19199", "--disable-quic",
                                             "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"]
@@ -261,17 +300,30 @@ final class PublicDesktopEntry: NSObject, NSApplicationDelegate, NSWindowDelegat
                         }
                     } else if !renewing {
                         self.pending = true; self.approvedUntil = verified.advanced(by: .seconds(60))
-                        let deadline = self.approvedUntil
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self, weak candidate] in
-                            guard let self, let candidate, self.gate === candidate, self.pending,
-                                  self.approvedUntil == deadline else { return }
-                            self.stop("确认时间已过，请重新检查专线。")
+                        self.confirmationTimer?.invalidate()
+                        self.confirmationTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: false) { [weak self, weak candidate] _ in
+                            guard let self, let candidate, self.gate === candidate, self.pending else { return }
+                            guard !self.checking else { return }
+                            self.pending = false; self.approvedUntil = nil
+                            self.checking = true; self.connect.isEnabled = false
+                            self.window.status.stringValue = "正在重新检查"
+                            self.state.stringValue = "确认已过期，正在重新核对专用出口。"
+                            self.check(candidate, local, route, launch: nil)
                         }
+                        self.window.status.stringValue = "等待确认"
                         self.connect.title = "确认进入 Claude"; self.connect.isEnabled = true
                         self.state.stringValue = "已核对固定出口，请在 60 秒内确认。"
                     }
                     self.checking = false
-                } catch { self.stop(error.localizedDescription) }
+                } catch {
+                    self.stop(error.localizedDescription)
+                    self.window.status.stringValue = "已阻止进入"
+                    self.window.check.stringValue = "进入检查：未通过"
+                    self.window.check.textColor = .systemRed
+                    if needsDNS, error is DesktopDNS.Failure {
+                        self.window.dns.stringValue = "DNS 出口：无法验证"
+                    }
+                }
             }
         }
     }

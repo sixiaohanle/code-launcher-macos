@@ -8,7 +8,7 @@ settings:
     CODE_SIGN_STYLE: Automatic
     ENABLE_HARDENED_RUNTIME: YES
     MARKETING_VERSION: "1.3"
-    CURRENT_PROJECT_VERSION: 21
+    CURRENT_PROJECT_VERSION: 22
     SWIFT_VERSION: "5.0"
     CLANG_ENABLE_OBJC_ARC: YES
     # Development builds and Developer ID exports use different NE entitlement values.
@@ -27,6 +27,10 @@ targets:
       - src/desktop/FirewallProbe.swift
       - src/desktop/ClaudeDiscovery.swift
       - src/desktop/PublicDesktopEntry.swift
+      - src/desktop/DesktopWindow.swift
+      - src/desktop/DesktopDNS.swift
+      - path: src/desktop/dns/dns_probe.py
+        buildPhase: resources
       - src/portable/ProxyGate.swift
       - src/portable/LauncherSupport.swift
       - path: build/firewall-assets/AppIcon.icns

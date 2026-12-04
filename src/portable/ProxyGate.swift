@@ -105,6 +105,7 @@ final class ProxyGate: @unchecked Sendable {
     private let profile: ProxyProfile
     private let listenPort: NWEndpoint.Port
     private let allowBrowser: Bool
+    private let allowDNSProbe: Bool
     private var listener: NWListener?
     private var tunnels: [UUID: Tunnel] = [:]
     private let probeKey = UUID().uuidString
@@ -117,9 +118,10 @@ final class ProxyGate: @unchecked Sendable {
     private var ready: ((Result<LocalProxy, Error>) -> Void)?
     private let onBlock: () -> Void
 
-    init(profile: ProxyProfile, allowBrowser: Bool = false, listenPort: NWEndpoint.Port = .any, onBlock: @escaping () -> Void) {
+    init(profile: ProxyProfile, allowBrowser: Bool = false, allowDNSProbe: Bool = false, listenPort: NWEndpoint.Port = .any, onBlock: @escaping () -> Void) {
         self.profile = profile
         self.allowBrowser = allowBrowser
+        self.allowDNSProbe = allowDNSProbe
         self.listenPort = listenPort
         self.onBlock = onBlock
     }
@@ -241,6 +243,12 @@ final class ProxyGate: @unchecked Sendable {
         if notify && wasOpen { DispatchQueue.main.async(execute: onBlock) }
     }
 
+    static func isDNSProbeHost(_ host: String) -> Bool {
+        if ["dnsleak.dev", "bash.ws", "ipv4.bash.ws"].contains(host) { return true }
+        return host.range(of: #"^(?:[a-z0-9]{8,40}-a[0-9]{2}\.t\.dnsleak\.dev|[1-3]\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.bash\.ws)$"#,
+                          options: .regularExpression) != nil
+    }
+
     private func accept(_ client: NWConnection) {
         guard listening, tunnels.count < 64 else { client.cancel(); return }
         let id = UUID()
@@ -254,7 +262,8 @@ final class ProxyGate: @unchecked Sendable {
             if auth == probe {
                 let name = host.lowercased()
                 guard name == "www.cloudflare.com" || name == "api.anthropic.com"
-                    || (self.allowBrowser && name == "claude.ai") else { return nil }
+                    || (self.allowBrowser && name == "claude.ai")
+                    || (self.allowDNSProbe && Self.isDNSProbeHost(name)) else { return nil }
                 return { [weak self] in
                     guard let self else { return false }
                     return self.proofDeadline == nil || self.hasValidProof()

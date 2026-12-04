@@ -17,8 +17,8 @@ output="$PWD/build/desktop/$mode/$CLAUDE_ENTRY_BUNDLE_ID"
 icons="$PWD/build/desktop/AppIcon.iconset"
 mkdir -p "$icons" build/firewall-assets
 for size in 16 32 128 256 512; do
-  /usr/bin/sips -z "$size" "$size" assets/AppIcon.png --out "$icons/icon_${size}x${size}.png" >/dev/null
-  /usr/bin/sips -z "$((size * 2))" "$((size * 2))" assets/AppIcon.png --out "$icons/icon_${size}x${size}@2x.png" >/dev/null
+  /usr/bin/sips -z "$size" "$size" assets/ClaudeEntryIcon.png --out "$icons/icon_${size}x${size}.png" >/dev/null
+  /usr/bin/sips -z "$((size * 2))" "$((size * 2))" assets/ClaudeEntryIcon.png --out "$icons/icon_${size}x${size}@2x.png" >/dev/null
 done
 /usr/bin/iconutil -c icns "$icons" -o build/firewall-assets/AppIcon.icns
 xcodegen generate --spec desktop-project.yml
