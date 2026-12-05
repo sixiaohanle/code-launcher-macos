@@ -1,0 +1,28 @@
+{
+  "os": "darwin",
+  "family": "clash-mihomo",
+  "deployment": "isolated-http-no-system-tun-change",
+  "expected_node": "专用线路-Hysteria2",
+  "expected_region": "__REGION__",
+  "expected_ip": "__EXPECTED_IP__",
+  "upstream_port": 19198,
+  "gate_port": 19199,
+  "control_port": 19200,
+  "controller": {
+    "kind": "unix",
+    "path": "__HOME__/.claude-guard/mihomo/control.sock"
+  },
+  "probe_state": "__HOME__/.claude-guard/probe-state",
+  "probe_grace": 20,
+  "config_path": "__HOME__/.claude-guard/mihomo/config.json",
+  "config_sha256": "__CONFIG_SHA256__",
+  "scope": "Claude HTTP proxy traffic only",
+  "same_exit_failover": true,
+  "failover": {
+    "enabled": false
+  },
+  "session_control": {
+    "enabled": true,
+    "permit_path": "__HOME__/.claude-guard/session-permit.json"
+  }
+}

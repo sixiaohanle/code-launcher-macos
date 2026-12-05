@@ -1,0 +1,1 @@
+../../tests/firewall_proxy_fixture.swift

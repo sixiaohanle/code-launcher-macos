@@ -5,3 +5,10 @@ __pycache__/
 .env
 .env.*
 /ClaudeEntry.xcodeproj/
+/same-exit/build/
+/same-exit/ClaudeEntry.xcodeproj/
+/same-exit/assets/
+/same-exit/local/
+/same-exit/prepared/
+/same-exit/src/route-pins.json
+/same-exit/src/ccg_*.py

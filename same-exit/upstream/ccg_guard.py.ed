@@ -1,0 +1,497 @@
+248a
+    if active is not None and read_active_route(original_state) != active:
+        return fail("Claude 网络保护：检查期间专用线路发生变化，请重新检查。", as_hook)
+.
+244a
+    elif mode == "--renew":
+        err, info = check_full(state, use_cache=False, exit_only=True)
+.
+228a
+    active = None
+    original_state = state
+    if state.get("same_exit_failover") is True:
+        if len(sys.argv) > 2:
+            route_id = sys.argv[2]
+        else:
+            active = read_active_route(state)
+            if active is None:
+                return fail("Claude 网络保护：尚无验收通过的专用线路，已阻断。", as_hook)
+            route_id = active[0]
+        try:
+            state = state_for_route(state, route_id)
+        except (ValueError, KeyError) as error:
+            return fail(str(error), as_hook)
+.
+220a
+def check_anthropic(state, proxy, allow_switching):
+    http_code = "000"
+    opener = proxy_opener(proxy)
+    # One bounded retry belongs to this fresh validation, not a grace period
+    # after a failed verdict. The gate still enforces its original proof TTL.
+    for attempt, timeout in enumerate((6, 3)):
+        started = time.monotonic()
+        try:
+            with opener.open("https://api.anthropic.com/", timeout=timeout) as response:
+                http_code = str(response.status)
+            break
+        except Exception as error:
+            code = str(getattr(error, "code", "000"))
+            http_code = code if code.isdigit() else "000"
+            if http_code == "000" or http_code.startswith("5"):
+                probe_diagnostic("anthropic", type(error).__name__, started)
+            if attempt or not transient_request_error(error):
+                break
+            err = check_fast(state, allow_switching=allow_switching)
+            if err:
+                return err, http_code
+    return None, http_code
+
+
+.
+215c
+        # Publish a complete measurement at validation completion. Readers must
+        # never see a partially written cache or a timestamp from probe start.
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=cache_path.parent,
+                                         prefix=".probe-", delete=False) as output:
+            temporary = Path(output.name)
+            output.write(f"{int(time.time())}|{ip}|{region}|{http_code}")
+        try:
+            os.replace(temporary, cache_path)
+        finally:
+            temporary.unlink(missing_ok=True)
+.
+213a
+    err = check_fast(state, allow_switching=allow_switching)
+    if err:
+        return err, {}
+.
+192,202c
+    # Routine renewal proves ownership of the route and its current public
+    # exit. A temporary service/API outage should not close a verified route.
+    http_code = "exit-only"
+    if not exit_only:
+        error, http_code = check_anthropic(state, proxy, allow_switching)
+        if error:
+            return error, {}
+.
+171,189c
+    if state.get("deployment") == "isolated-http-no-system-tun-change" and not check_live_binding(state):
+        return "Claude 网络保护：实际连接链路无法证明绑定唯一专用节点。", {}
+
+    ip, loc = "", ""
+    with tempfile.TemporaryDirectory(prefix="claude-network-guard.") as directory:
+        dest = Path(directory) / "trace"
+        for url in (
+            "https://www.cloudflare.com/cdn-cgi/trace",
+            "https://1.1.1.1/cdn-cgi/trace",
+            "https://claude.ai/cdn-cgi/trace",
+        ):
+            if fetch_trace(url, proxy, dest):
+                trace = dest.read_text(encoding="utf-8", errors="replace")
+                ip, loc = parse_trace(trace)
+                if (ip and state.get("expected_ip") and ip != state["expected_ip"]) or (loc and loc != region):
+                    cache_path.unlink(missing_ok=True)
+                    if ip and state.get("expected_ip") and ip != state["expected_ip"]:
+                        return "Claude 网络保护：实际出口 IP 与指定专用 IP 不符。", {}
+                    return f"Claude 网络保护：实际出口不在选定地区（期望：{region} 实际：{loc}）。", {}
+                if ip and loc:
+                    break
+    if (require_anthropic or exit_only) and loc != region:
+.
+168c
+            if parts[2] == region and parts[1] and (not state.get("expected_ip") or parts[1] == state["expected_ip"]) and 0 <= age < grace:
+.
+160c
+    if use_cache and not exit_only and cache_path.is_file():
+.
+151a
+    if exit_only and (state.get("same_exit_failover") is not True or not dedicated_destination(state)):
+        return "Claude 网络保护：当前状态不允许专线续验。", {}
+.
+150a
+    exit_only: bool = False,
+.
+144a
+def controller_get(controller: dict, endpoint: str) -> dict | None:
+    # The dedicated core exposes a Unix socket. Never consult macOS proxy
+    # settings or start a curl process for each local policy check.
+    if controller.get("kind") != "unix":
+        return legacy_controller_get(controller, endpoint)
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+            peer.settimeout(2.5)
+            peer.connect(controller["path"])
+            peer.sendall(f"GET {endpoint} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".encode("ascii"))
+            with http.client.HTTPResponse(peer) as response:
+                response.begin()
+                if response.status != 200:
+                    return None
+                limit = 8 * 1024 * 1024
+                body = response.read(limit + 1)
+                if len(body) > limit:
+                    return None
+                value = json.loads(body)
+                return value if isinstance(value, dict) else None
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
+        return None
+
+
+def check_live_binding(state: dict) -> bool:
+    """Older Mihomo has no listeners API; inspect this live probe's actual chain."""
+    if state.get("same_exit_failover") is True:
+        try:
+            return _binding_attempt(state, "www.cloudflare.com", 6, retry_tls=True)
+        except (TimeoutError, ConnectionError, ssl.SSLEOFError):
+            # Only a transport error before any route verdict can reach here.
+            # The second TLS peer still goes through the exact same listener.
+            return _binding_attempt(state, "1.1.1.1", 3)
+    return _binding_attempt(state, "www.cloudflare.com", 6)
+
+
+def _binding_attempt(state, host, timeout, *, retry_tls=False):
+    sock = None
+    started = time.monotonic()
+    stage = "binding_connect"
+    try:
+        sock = socket.create_connection(("127.0.0.1", int(state["upstream_port"])), timeout=timeout)
+        local_port = str(sock.getsockname()[1])
+        sock.sendall(f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n".encode("ascii"))
+        stage = "binding_connect_reply"
+        header = b""
+        while b"\r\n\r\n" not in header and len(header) < 8192:
+            chunk = sock.recv(1)
+            if not chunk:
+                probe_diagnostic(stage, "EmptyReply", started)
+                return False
+            header += chunk
+        if not header.startswith(b"HTTP/1.1 200"):
+            probe_diagnostic(stage, "ConnectRejected", started)
+            return False
+        stage = "binding_tls"
+        sock = TLS_CONTEXT.wrap_socket(sock, server_hostname=host)
+        stage = "binding_snapshot"
+        wanted = {"inboundName": state.get("inbound_name", "claude-residential-only"),
+                  "specialProxy": state["expected_node"]}
+        if state.get("same_exit_failover") is True:
+            wanted["remoteDestination"] = DEDICATED_SERVER_IP
+        # The controller can publish a new connection slightly after its TLS
+        # handshake. Keep this same socket alive while polling its own record.
+        # Positive evidence of a different route is never retried.
+        for attempt in range(3):
+            data = controller_get(state["controller"], "/connections")
+            for connection in (data or {}).get("connections") or []:
+                metadata = connection.get("metadata") or {}
+                if (str(metadata.get("sourcePort")) != local_port or
+                        str(metadata.get("inboundPort")) != str(state["upstream_port"])):
+                    continue
+                chain = connection.get("chains")
+                if (any(metadata.get(key) is not None and metadata[key] != value
+                        for key, value in wanted.items()) or
+                        chain is not None and chain != [state["expected_node"]]):
+                    probe_diagnostic(stage, "RouteMismatch", started)
+                    return False
+                if all(metadata.get(key) == value for key, value in wanted.items()) and chain == [state["expected_node"]]:
+                    if attempt:
+                        probe_diagnostic(stage, "SnapshotRecovered", started)
+                    return True
+            if attempt < 2:
+                time.sleep(.15)
+        probe_diagnostic(stage, "SnapshotUnavailable", started)
+        return False
+    except Exception as error:
+        probe_diagnostic(stage, type(error).__name__, started)
+        if retry_tls and stage == "binding_tls" and isinstance(error, (TimeoutError, ConnectionError, ssl.SSLEOFError)):
+            raise
+        return False
+    finally:
+        if sock is not None:
+            sock.close()
+
+
+.
+129c
+    except Exception as error:
+        probe_diagnostic("trace", type(error).__name__, started)
+.
+126,127c
+        with opener.open(url, timeout=4) as response:
+            limit = 8192
+            data = response.read(limit + 1)
+            if response.status != 200 or len(data) > limit:
+                return False
+            dest.write_bytes(data)
+.
+124c
+    opener = proxy_opener(proxy, trace=True)
+    started = time.monotonic()
+.
+122a
+class RequiredProxy(urllib.request.ProxyHandler):
+    def proxy_open(self, request, proxy, _request_type):
+        # The route checks must still use the private port with NO_PROXY or
+        # macOS proxy exceptions set for an inspection hostname.
+        request.set_proxy(urlsplit(proxy).netloc, "http")
+
+
+class NoTraceRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def proxy_opener(proxy: str, *, trace=False):
+    handlers = [
+        RequiredProxy({"http": proxy, "https": proxy}),
+        urllib.request.HTTPSHandler(context=TLS_CONTEXT),
+    ]
+    if trace:
+        handlers.append(NoTraceRedirect())
+    return urllib.request.build_opener(*handlers)
+
+
+.
+99a
+        if state.get("deployment") == "isolated-http-no-system-tun-change":
+            transport = RESIDENTIAL_TRANSPORTS.get(node)
+            if transport is None or proxies.get(node, {}).get("type") != transport:
+                return "Claude 网络保护：唯一专用节点不匹配。"
+.
+91a
+    if state.get("same_exit_failover") is True and (
+        configs.get("allow-lan") is not False or not isinstance(tun, dict) or tun.get("enable") is not False
+    ):
+        return "Claude 网络保护：发现非专用监听或系统接管，保持阻断。"
+.
+88c
+    if isinstance(tun, dict) and tun.get("enable") is False and os_name() != "windows" and state.get("deployment") != "isolated-http-no-system-tun-change":
+.
+71a
+    if state.get("same_exit_failover") is True:
+        listener_error = dedicated_listener_error(int(upstream))
+        if listener_error:
+            return listener_error
+    elif not tcp_open("127.0.0.1", int(upstream)):
+        return "Claude 网络保护：绑定的本地代理端口未监听，已拒绝。"
+.
+70c
+    if not upstream:
+.
+65a
+    if node in {"DIRECT", "REJECT", "PASS", "GLOBAL", ""}:
+        return "Claude 网络保护：必须绑定一个具体专用节点。"
+    if state.get("deployment") == ISOLATED:
+        try:
+            payload = Path(state["config_path"]).read_bytes()
+            if hashlib.sha256(payload).hexdigest() != state["config_sha256"]:
+                return "Claude 网络保护：专用配置摘要发生变化，保持阻断。"
+            if state.get("same_exit_failover") is True:
+                if not valid_dedicated_config(state, json.loads(payload)):
+                    return "Claude 网络保护：专用主备线路配置不符，保持阻断。"
+            elif state.get("session_control") is not None and not valid_native_residential_config(state, json.loads(payload)):
+                return "Claude 网络保护：专用线路未固定到指定代理，保持阻断。"
+        except (OSError, KeyError, ValueError, TypeError, AttributeError):
+            return "Claude 网络保护：专用配置摘要发生变化，保持阻断。"
+.
+41a
+    session_error = check_session_permission(state)
+    if session_error:
+        return session_error
+.
+40a
+def dedicated_listener_error(port: int) -> str | None:
+    """Retry a transient connection error on this same loopback listener only."""
+    error = None
+    for timeout in (0.35, 0.5):
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=timeout):
+                return None
+        except (TimeoutError, ConnectionRefusedError) as failure:
+            error = failure
+        except OSError:
+            return "Claude 网络保护：本地专用代理连接失败，已阻断。"
+    if isinstance(error, TimeoutError):
+        return "Claude 网络保护：本地专用代理连接超时，已阻断。"
+    return "Claude 网络保护：本地专用代理拒绝连接，已阻断。"
+
+
+.
+19a
+class DedicatedRoute(NamedTuple):
+    node: str
+    port: int
+    transport: str
+    server_port: int
+    listener: str
+
+
+DEDICATED_ROUTES = {
+    "hy2": DedicatedRoute("专用线路-Hysteria2", 19198, "hysteria2", 443, "claude-residential-only"),
+    "reality": DedicatedRoute("专用线路-Reality", 19201, "vless", 443, "claude-residential-reality"),
+    "tls": DedicatedRoute("专用线路-TLS", 19202, "vless", 2443, "claude-residential-tls"),
+}
+from route_pins import SERVER_IP as DEDICATED_SERVER_IP, INTERFACE, TLS_NAME
+DEDICATED_EXIT_REGION = FIXED_REGION
+ISOLATED = "isolated-http-no-system-tun-change"
+CONFIG_FIELDS = {
+    "mixed-port", "allow-lan", "bind-address", "mode", "log-level", "ipv6",
+    "interface-name", "tun", "external-controller-unix", "profile", "proxies",
+    "listeners", "rules",
+}
+
+
+def valid_native_residential_config(state: dict, config: dict) -> bool:
+    node = state.get("expected_node")
+    transports = {"美国住宅-Hysteria2": "hysteria2", "美国住宅-Trojan": "trojan"}
+    if (not isinstance(node, str) or node not in transports or not isinstance(config, dict)
+            or not fixed_destination(state) or state.get("upstream_port") != 19198
+            or set(config) != CONFIG_FIELDS or config.get("mixed-port") != 0
+            or config.get("bind-address") != "127.0.0.1" or config.get("interface-name") != INTERFACE
+            or config.get("allow-lan") is not False or config.get("ipv6") is not False
+            or config.get("tun") != {"enable": False} or config.get("mode") != "rule"
+            or config.get("rules") != ["MATCH,REJECT"]
+            or config.get("external-controller-unix") != state["controller"]["path"]):
+        return False
+    if config.get("listeners") != [{"name": "claude-residential-only", "type": "http", "listen": "127.0.0.1",
+                                    "port": 19198, "udp": False, "proxy": node}]:
+        return False
+    proxies = config.get("proxies")
+    if not isinstance(proxies, list) or len(proxies) != 1 or not isinstance(proxies[0], dict):
+        return False
+    proxy = proxies[0]
+    return (proxy.get("name") == node and proxy.get("type") == transports[node]
+            and proxy.get("server") == "198.51.100.17" and proxy.get("port") == 443
+            and proxy.get("skip-cert-verify") is False and bool(proxy.get("fingerprint"))
+            and "dialer-proxy" not in proxy and proxy.get("interface-name", INTERFACE) == INTERFACE)
+
+
+def state_for_route(state: dict, route_id: str) -> dict:
+    if (state.get("same_exit_failover") is not True or route_id not in DEDICATED_ROUTES
+            or not dedicated_destination(state) or state.get("deployment") != ISOLATED
+            or state.get("family") != "clash-mihomo"):
+        raise ValueError("Claude 网络保护：专用主备线路配置无效，已阻断。")
+    route = DEDICATED_ROUTES[route_id]
+    return {
+        **state, "route_id": route_id, "expected_node": route.node,
+        "upstream_port": route.port, "inbound_name": route.listener,
+        "probe_state": str(Path(state["probe_state"]).with_suffix("." + route_id)),
+    }
+
+
+def read_active_route(state: dict) -> tuple[str, int] | None:
+    if state.get("same_exit_failover") is not True or not dedicated_destination(state):
+        return None
+    try:
+        with socket.create_connection(("127.0.0.1", int(state["control_port"])), timeout=2) as peer:
+            peer.sendall(b"ROUTE\n")
+            with peer.makefile("rb") as response:
+                decision, route, generation = response.readline(64).decode("ascii").strip().split("\t")
+        if decision == "OK" and route in DEDICATED_ROUTES and generation.isdecimal():
+            return route, int(generation)
+    except (OSError, ValueError, KeyError):
+        pass
+    return None
+
+
+def dedicated_destination(state: dict) -> bool:
+    return fixed_destination(state)
+
+
+def valid_dedicated_config(state: dict, config: dict) -> bool:
+    """Each private listener has one authenticated path to the same VPS."""
+    route = DEDICATED_ROUTES.get(state.get("route_id"))
+    controller = state.get("controller")
+    if (not route or not dedicated_destination(state)
+            or not isinstance(controller, dict) or controller.get("kind") != "unix"
+            or (state["expected_node"], state["upstream_port"], state["inbound_name"])
+            != (route.node, route.port, route.listener)
+            or set(config) != CONFIG_FIELDS
+            or config.get("mixed-port") != 0 or config.get("bind-address") != "127.0.0.1"
+            or config.get("allow-lan") is not False or config.get("ipv6") is not False
+            or config.get("interface-name") != INTERFACE
+            or config.get("tun") != {"enable": False} or config.get("mode") != "rule"
+            or config.get("rules") != ["MATCH,REJECT"]
+            or config.get("external-controller-unix") != controller["path"]):
+        return False
+    listeners = [
+        {"name": candidate.listener, "type": "http", "listen": "127.0.0.1",
+         "port": candidate.port, "udp": False, "proxy": candidate.node}
+        for candidate in DEDICATED_ROUTES.values()
+    ]
+    proxies = config.get("proxies")
+    if config.get("listeners") != listeners or not isinstance(proxies, list) or len(proxies) != len(DEDICATED_ROUTES):
+        return False
+    for (route_id, candidate), proxy in zip(DEDICATED_ROUTES.items(), proxies):
+        if (not isinstance(proxy, dict) or proxy.get("name") != candidate.node
+                or proxy.get("type") != candidate.transport or proxy.get("server") != DEDICATED_SERVER_IP
+                or proxy.get("port") != candidate.server_port or "dialer-proxy" in proxy
+                or proxy.get("skip-cert-verify") is not False
+                or proxy.get("interface-name", INTERFACE) != INTERFACE):
+            return False
+        reality = proxy.get("reality-opts")
+        # The new server has a public CA certificate for this IP. Normal
+        # certificate identity checks permit its scheduled renewal without
+        # trusting a stale leaf-certificate fingerprint.
+        identity_field = "sni" if route_id == "hy2" else "servername"
+        if route_id in ("hy2", "tls") and (proxy.get(identity_field) != TLS_NAME
+                or "fingerprint" in proxy):
+            return False
+        if route_id != "hy2" and (proxy.get("tls") is not True or proxy.get("network", "tcp") != "tcp"):
+            return False
+        if route_id == "reality" and (not isinstance(reality, dict) or not reality.get("public-key")):
+            return False
+        if route_id == "tls" and reality is not None:
+            return False
+    return True
+
+
+def probe_diagnostic(stage: str, outcome: str, started: float) -> None:
+    """Only fixed stages, exception types and durations; never exception text."""
+    details = {"stage": stage, "outcome": outcome,
+               "elapsed_ms": round((time.monotonic() - started) * 1000)}
+    print("PROBE_DIAG " + json.dumps(details), file=sys.stderr)
+
+
+def transient_request_error(error: Exception) -> bool:
+    if isinstance(error, URLError):
+        error = error.reason
+    return isinstance(error, (TimeoutError, ConnectionError, ssl.SSLEOFError))
+
+
+.
+18a
+RESIDENTIAL_TRANSPORTS = {
+    "美国住宅-Trojan": "Trojan",
+    "美国住宅-Hysteria2": "Hysteria2",
+    "印尼雅加达-Trojan": "Trojan",
+    "印尼雅加达-Hysteria2": "Hysteria2",
+    "专用线路-Hysteria2": "Hysteria2",
+    "专用线路-Reality": "Vless",
+    "专用线路-TLS": "Vless",
+    "印尼雅加达-Reality": "Vless",
+    "印尼雅加达-TLS": "Vless",
+}
+.
+17c
+from ccg_detect import controller_get as legacy_controller_get, load_state, os_name, tcp_open, walk_leaf
+from session_policy import FIXED_IP, FIXED_REGION, check_session_permission, fixed_destination
+.
+12a
+# This Python installation has no default CA bundle. Use the existing Mozilla
+# roots only in this dedicated verifier; never disable TLS verification.
+import certifi
+TLS_CONTEXT = ssl.create_default_context(cafile=certifi.where())
+
+.
+11a
+from typing import NamedTuple
+.
+10a
+from urllib.error import URLError
+from urllib.parse import urlsplit
+.
+6a
+import hashlib
+import http.client
+import os
+import socket
+import ssl
+.
