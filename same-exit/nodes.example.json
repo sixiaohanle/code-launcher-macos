@@ -1,0 +1,5 @@
+{
+  "hy2": {"password": "REPLACE_HY2_PASSWORD", "alpn": ["h3"], "obfs": "salamander", "obfs-password": "REPLACE_OBFS_PASSWORD"},
+  "reality": {"uuid": "REPLACE_REALITY_UUID", "servername": "reality.example.org", "client-fingerprint": "chrome", "flow": "xtls-rprx-vision", "reality-opts": {"public-key": "REPLACE_PUBLIC_KEY", "short-id": "REPLACE_SHORT_ID"}},
+  "tls": {"uuid": "REPLACE_TLS_UUID"}
+}

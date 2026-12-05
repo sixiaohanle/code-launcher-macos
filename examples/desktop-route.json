@@ -1,0 +1,6 @@
+{
+  "serverIPv4": "203.0.113.10",
+  "port": 443,
+  "tlsServerName": "proxy.example.org",
+  "expectedIPv4": "198.51.100.20"
+}

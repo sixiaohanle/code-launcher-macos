@@ -1,0 +1,96 @@
+name: ClaudeEntry
+options:
+  deploymentTarget:
+    macOS: "14.0"
+settings:
+  base:
+    DEVELOPMENT_TEAM: ${CLAUDE_ENTRY_TEAM}
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_HARDENED_RUNTIME: YES
+    MARKETING_VERSION: "1.3"
+    CURRENT_PROJECT_VERSION: 21
+    FILTER_BUILD_VERSION: 21
+    SWIFT_VERSION: "5.0"
+    CLANG_ENABLE_OBJC_ARC: YES
+    # Development builds and Developer ID exports use different NE entitlement values.
+    FILTER_ENTITLEMENT: content-filter-provider
+    ENTRY_BUNDLE_ID: "${CLAUDE_ENTRY_BUNDLE_ID}"
+    FIREWALL_GROUP: "$(DEVELOPMENT_TEAM).$(ENTRY_BUNDLE_ID)"
+targets:
+  Entry:
+    type: application
+    platform: macOS
+    sources:
+      - src/main.swift
+      - path: src/route-pins.json
+        buildPhase: resources
+      - src/CageEntry.swift
+      - src/EntryFirewall.swift
+      - src/AppleDeviceResolver.swift
+      - src/DeviceDebugLog.swift
+      - src/FirewallProbe.swift
+      - src/ClaudeDiscovery.swift
+      - src/PublicDesktopEntry.swift
+      - src/portable/ProxyGate.swift
+      - src/portable/LauncherSupport.swift
+      - path: build/firewall-assets/AppIcon.icns
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_NAME: Claude专用入口
+        EXECUTABLE_NAME: ClaudeEntry
+        PRODUCT_BUNDLE_IDENTIFIER: "$(ENTRY_BUNDLE_ID)"
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) CLAUDE_RESIDENTIAL_ENTRY EMBEDDED_EGRESS_FILTER $(ENTRY_VARIANT)"
+        CODE_SIGN_ENTITLEMENTS: src/firewall/Entry.entitlements
+    info:
+      path: build/firewall-meta/Entry.plist
+      properties:
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundlePackageType: "$(PRODUCT_BUNDLE_PACKAGE_TYPE)"
+        EntryFirewallBuild: "$(FILTER_BUILD_VERSION)"
+        CFBundleIconFile: AppIcon
+        CFBundleDisplayName: Claude专用入口
+        NSPrincipalClass: NSApplication
+        NSSystemExtensionUsageDescription: 仅在你启用后，限制 Claude 及可识别子进程的出站连接。
+    dependencies:
+      - target: Filter
+        embed: true
+  Filter:
+    productName: "${CLAUDE_ENTRY_BUNDLE_ID}.firewall"
+    type: system-extension
+    platform: macOS
+    sources:
+      - src/firewall/main.m
+      - src/firewall/FilterDataProvider.m
+      - src/firewall/EgressPolicy.m
+      - src/firewall/DeviceFlowResolver.m
+      - src/firewall/GateListener.m
+    dependencies:
+      - sdk: NetworkExtension.framework
+      - sdk: Security.framework
+      - sdk: libbsm.tbd
+    settings:
+      base:
+        CURRENT_PROJECT_VERSION: "$(FILTER_BUILD_VERSION)"
+        PRODUCT_NAME: "${CLAUDE_ENTRY_BUNDLE_ID}.firewall"
+        PRODUCT_BUNDLE_IDENTIFIER: "$(ENTRY_BUNDLE_ID).firewall"
+        CODE_SIGN_ENTITLEMENTS: src/firewall/Filter.entitlements
+        SKIP_INSTALL: YES
+    info:
+      path: build/firewall-meta/Filter.plist
+      properties:
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundlePackageType: "$(PRODUCT_BUNDLE_PACKAGE_TYPE)"
+        CFBundleDisplayName: Claude 专用出站保护
+        NSSystemExtensionUsageDescription: 检查 Claude 的网络目的地址和端口。
+        NetworkExtension:
+          NEMachServiceName: "$(FIREWALL_GROUP).filter"
+          NEProviderClasses:
+            com.apple.networkextension.filter-data: CEFilterDataProvider
+schemes:
+  Entry:
+    build:
+      targets:
+        Entry: all

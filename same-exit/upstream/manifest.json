@@ -1,0 +1,16 @@
+{
+  "ccg_detect.py": {
+    "upstream_sha256": "322180d38d5fd8308dc6c7ad39dd67c8d492cd26e9261db05d9460e83faa0a81"
+  },
+  "ccg_failover.py": {
+    "upstream_sha256": "3e404116e48893ed10f908369088237c4f5abcc0a181621aaacf8e00cbb82ab3"
+  },
+  "ccg_guard.py": {
+    "upstream_sha256": "2fe89b888f531edc950332e25aab100dc98370b2fb49851c2615dcbe0b89b7ce",
+    "result_sha256": "e12861a0b92f719e13cc69aa88efc5134604f129a00a5a161430103e80ec4c41"
+  },
+  "ccg_gate.py": {
+    "upstream_sha256": "0a3f51e39dc0841d8d1c5284d41baf7f6ba134bc676017144f9c70a046040caf",
+    "result_sha256": "c77e4d085227fee8f1fc8aa3d25a40748354e6ae953b9aa79d6df3ecc8a1c957"
+  }
+}

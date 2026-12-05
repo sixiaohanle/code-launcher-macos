@@ -1,0 +1,8 @@
+{
+  "expected_ip": "192.0.2.42",
+  "expected_region": "TW",
+  "server_ip": "192.0.2.42",
+  "tls_name": "192.0.2.42",
+  "interface": "en1",
+  "timezone": "Asia/Taipei"
+}

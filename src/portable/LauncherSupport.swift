@@ -66,10 +66,10 @@ enum LauncherSupport {
         return values
     }
 
-    static func measure(_ local: LocalProxy, expected: String, checkAPI: Bool) throws -> Date {
+    static func measure(_ local: LocalProxy, expected: String, checkAPI: Bool) throws -> ContinuousClock.Instant {
         let trace = try probe(local, "https://www.cloudflare.com/cdn-cgi/trace?check=" + UUID().uuidString)
         try verifyExit(body: trace.body, http: trace.http, expected: expected)
-        let verified = Date()
+        let verified = ContinuousClock().now
         if checkAPI {
             let result = try probe(local, "https://api.anthropic.com/")
             guard [200, 401, 404].contains(result.http) else {

@@ -1,0 +1,644 @@
+359a
+    if same_exit_route_ports:
+        threading.Thread(target=dns_monitor, args=(state,), daemon=True).start()
+.
+347c
+    logging.info("gate %s -> %s control %s", gate_port, same_exit_route_ports or upstream_addr, control_port)
+.
+344c
+    threading.Thread(target=monitor, daemon=True).start()
+.
+342c
+        ok, reason = run_guard("--fast", 6)
+        if ok:
+            logging.info("gate starts closed pending a fresh route probe")
+        else:
+            logging.warning("gate starts closed: %s", reason)
+        monitor = safety_monitor
+.
+335,340c
+    if same_exit_route_ports:
+        logging.info("gate starts closed pending fresh Dedicated route proof")
+        monitor = same_exit_safety_monitor
+.
+331a
+        same_exit_route_ports = {route: policy.port for route, policy in DEDICATED_ROUTES.items()}
+        upstream_addr = ("127.0.0.1", next(iter(same_exit_route_ports.values())))
+    else:
+        upstream_addr = ("127.0.0.1", int(state.get("upstream_port") or state.get("bind_port")))
+
+.
+329,330c
+    if state.get("same_exit_failover") is True:
+        from ccg_guard import DEDICATED_ROUTES
+.
+322c
+    global listener, control_listener, same_exit_route_ports
+.
+304c
+            detail = reason if not ok else "gate route or authorization became unsafe during validation"
+.
+299,301c
+        if snapshot is not None:
+            # The background verifier owns the full exit proof. Launch checks
+            # keep its original expiration and verify this route's live policy.
+            ok, reason = run_dedicated_fast_check(snapshot[0], 6)
+            current = apply_selected_fast_probe(snapshot, ok, reason)
+            if ok and not current:
+                reason = "gate route became unsafe during validation"
+            ok = current
+        else:
+            with full_validation_lock:
+                ok, reason = run_guard("--check", 32)
+        state = load_state()
+        authorized = ok and application_access(state)
+        if snapshot is None:
+            ready = safe_event.is_set()
+        else:
+            ready = route_snapshot(live_session(state).get("session_id", "")) == snapshot
+            if ok and not ready:
+                ok, reason = False, "current route or DNS proof unavailable"
+        if authorized and ready:
+.
+296c
+        if not application_access(load_state()):
+            client.sendall(b"BLOCK\texplicit user confirmation required\n")
+            return
+        snapshot = route_snapshot() if same_exit_route_ports else None
+        if (same_exit_route_ports and snapshot is None) or not safe_event.is_set():
+.
+293c
+        command = client.recv(64).strip()
+        if command == b"PROGRESS" and same_exit_route_ports:
+            with route_state_lock:
+                stage = progress_stage
+            client.sendall((json.dumps({"stage": stage}) + "\n").encode("ascii"))
+            return
+        if command == b"STATE":
+            if same_exit_route_ports:
+                session_id = live_session(load_state()).get("session_id", "")
+                ready = route_snapshot(session_id) is not None
+            else:
+                with route_state_lock:
+                    ready = safe_event.is_set() and time.monotonic() < proof_valid_until
+            client.sendall(b"OK\n" if ready else b"BLOCK\n")
+            return
+        if command == b"ROUTE":
+            session_id = live_session(load_state()).get("session_id", "") if same_exit_route_ports else ""
+            snapshot = route_snapshot(session_id) if same_exit_route_ports else None
+            client.sendall(f"OK\t{snapshot[0]}\t{snapshot[1]}\n".encode("ascii") if snapshot else b"BLOCK\n")
+            return
+        if command == b"DNS":
+            client.sendall((json.dumps(dns_status(), ensure_ascii=False) + "\n").encode("utf-8"))
+            return
+        if command != b"CHECK":
+.
+289a
+def dns_monitor(state: dict) -> None:
+    global dns_observation
+    from ccg_guard import TLS_CONTEXT
+    from dns_probe import measure
+
+    previous = None
+    next_check = 0.0
+    while not stop_event.wait(1):
+        with route_state_lock:
+            session_id = live_session(state).get("session_id")
+            snapshot = owned_snapshot_locked(session_id)
+            if snapshot is None:
+                continue
+            observation = dns_observation
+            current = (snapshot, session_id)
+            now = time.monotonic()
+            if previous != current:
+                previous = current
+                remaining = min(observation[3] - now, DNS_PROOF_TTL - (time.time() - observation[2]["checked_at"]))
+                next_check = now + max(0, remaining - (DNS_PROOF_TTL - DNS_REFRESH_INTERVAL))
+            if now < next_check:
+                continue
+
+        def still_valid():
+            return (route_snapshot() == snapshot
+                    and live_session(state).get("session_id") == session_id)
+
+        started = time.monotonic()
+        try:
+            result = measure(same_exit_route_ports[snapshot[0]], TLS_CONTEXT, FIXED_IP,
+                             still_valid=still_valid)
+        except Exception as error:
+            logging.warning("DNS observation error: %s", type(error).__name__)
+            result = {"status": "unavailable", "message": "DNS 出口暂时无法确认。"}
+        next_check = time.monotonic() + (DNS_REFRESH_INTERVAL if result["status"] == "verified" else DNS_RETRY_INTERVAL)
+        if still_valid():
+            with route_state_lock:
+                if route_snapshot_locked() == snapshot:
+                    if result["status"] == "exit_mismatch":
+                        revoke_selected_route_locked("DNS 检查确认公网出口不符")
+                    elif result["status"] == "verified":
+                        dns_observation = (snapshot, session_id, result, started + DNS_PROOF_TTL)
+                    # On transient failure retain only the unexpired original evidence.
+                    # route_snapshot_locked revokes it at the deadline and wakes the candidate race.
+
+
+def dns_status() -> dict:
+    if not same_exit_route_ports:
+        return {}
+    session_id = live_session(load_state()).get("session_id")
+    with route_state_lock:
+        snapshot = route_snapshot_locked()
+        if snapshot is None or not session_id:
+            return {}
+        observation = dns_observation
+        value = {"status": "checking"}
+        if observation is not None and observation[:2] == (snapshot, session_id):
+            value = observation[2]
+        return {**value, "route": snapshot[0], "generation": snapshot[1]}
+
+
+.
+280a
+    except (OSError, ValueError, UnicodeError):
+        pass
+.
+275a
+                if not authorized() or (snapshot is not None and route_snapshot(dns_session) != snapshot):
+                    return
+.
+260a
+            if not authorized() or (snapshot is not None and route_snapshot(dns_session) != snapshot):
+                break
+.
+257,259d
+254a
+        if snapshot is not None and not authorized():
+            return
+        with route_state_lock:
+            if snapshot is not None and route_snapshot_locked(dns_session) != snapshot:
+                return
+            if not safe_event.is_set():
+                return
+            pair = (client, upstream)
+            with active_lock:
+                active_pairs.add(pair)
+        upstream.sendall(initial)
+.
+253a
+        if snapshot is None:
+            with validation_lock:
+                ok, reason = run_guard("--fast", 6)
+            if not ok or not safe_event.is_set():
+                logging.warning("connection denied by guard: %s", reason)
+                return
+        # This IPv4 residential product must never accept an IPv6 literal target.
+        # Hostnames stay in CONNECT and are resolved by the remote HTTP proxy.
+        client.settimeout(5)
+        initial = b""
+        while b"\r\n\r\n" not in initial and len(initial) < 65536:
+            chunk = client.recv(4096)
+            if not chunk:
+                return
+            initial += chunk
+        parts = initial.split(b"\r\n", 1)[0].decode("ascii").split()
+        if len(parts) != 3:
+            return
+        parsed = urlsplit("//" + parts[1] if parts[0] == "CONNECT" else parts[1])
+        host = parsed.hostname or ""
+        if not is_public_target(host):
+            client.sendall(b"HTTP/1.1 403 Local target blocked\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+            return
+        # Preparing/checking never opens Claude's traffic. Only the short-lived
+        # diagnostic token may use the gate before explicit user confirmation.
+        head, separator, body = initial.partition(b"\r\n\r\n")
+        lines = head.split(b"\r\n")
+        tokens = [line.split(b":", 1)[1].strip().decode("ascii") for line in lines[1:]
+                  if line.lower().startswith(b"proxy-authorization:")]
+        token = tokens[0][len("ClaudeEntryProbe "):] if len(tokens) == 1 and tokens[0].startswith("ClaudeEntryProbe ") else None
+        state = load_state()
+        is_probe = bool(parts[0] == "CONNECT" and parsed.port == 443 and probe_access(state, token, host))
+        if not is_probe and not application_access(state):
+            client.sendall(b"HTTP/1.1 403 Confirmation required\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+            return
+        # Permitted preflight probes may run before DNS verification. Actual
+        # application streams always require proof for their own session.
+        dns_session = None
+        def authorized():
+            state = load_state()
+            if is_probe:
+                return probe_access(state, token, host)
+            return (application_access(state) and
+                    (dns_session is None or live_session(state).get("session_id") == dns_session))
+
+        if snapshot is not None and not is_probe:
+            dns_session = live_session(state).get("session_id", "")
+            if route_snapshot(dns_session) != snapshot:
+                client.sendall(b"HTTP/1.1 503 Dedicated DNS unverified\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                return
+        # A local diagnostic token is never forwarded to any server.
+        initial = b"\r\n".join(line for line in lines if not line.lower().startswith(b"proxy-authorization:")) + separator + body
+        if snapshot is not None:
+            if route_snapshot(dns_session) != snapshot:
+                return
+            # Revalidate this connection without delaying unrelated relay threads.
+            ok, reason = run_dedicated_fast_check(snapshot[0], 6)
+            if not apply_selected_fast_probe(snapshot, ok, reason):
+                if not ok:
+                    logging.warning("connection denied by guard: %s", reason)
+                return
+            upstream_addr = ("127.0.0.1", same_exit_route_ports[snapshot[0]])
+.
+249,252c
+        snapshot = route_snapshot() if same_exit_route_ports else None
+        if same_exit_route_ports and snapshot is None:
+.
+244a
+def same_exit_probe_cycle() -> int:
+    global failed_route, proof_valid_until, transport_checked_wall
+    with route_state_lock:
+        snapshot = owned_snapshot_locked(candidate_session()[0])
+        # Renew an active proof only inside its original validity window.
+        # A new candidate has no open traffic and keeps its shorter timeout.
+        renewal_budget = min(18.0, proof_valid_until - time.monotonic())
+        initial_generation = route_generation
+        skip_route = failed_route
+        failed_route = None
+        route_changed.clear()
+    if snapshot is not None:
+        if renewal_budget <= 0:
+            return 0
+        ok, reason = run_guard("--renew", renewal_budget, snapshot[0])
+        proved_at = time.monotonic()
+        with route_state_lock:
+            if owned_snapshot_locked(candidate_session()[0]) != snapshot:
+                return 0
+            if not ok:
+                revoke_selected_route_locked(reason)
+                return 0
+            proof_valid_until = proved_at + PROOF_TTL
+            transport_checked_wall = time.time()
+        return 10
+
+    return probe_dedicated_routes([route for route in same_exit_route_ports if route != skip_route], initial_generation)
+
+
+def same_exit_probe_loop() -> None:
+    while not stop_event.is_set():
+        delay = same_exit_probe_cycle()
+        if delay:
+            route_changed.wait(delay)
+
+
+def same_exit_safety_monitor() -> None:
+    threading.Thread(target=same_exit_probe_loop, daemon=True).start()
+    while not stop_event.wait(1):
+        snapshot = route_snapshot()
+        if snapshot is not None:
+            ok, reason = run_guard("--fast", 5, snapshot[0])
+            apply_selected_fast_probe(snapshot, ok, reason)
+
+
+.
+221,242c
+            pending -= 1
+            if proof is not None and select_dedicated_candidate(proof):
+                return min(10, max(0, proof.proved_at + PROOF_TTL - time.monotonic() - 18))
+        return 2
+    finally:
+        cancelled.set()
+.
+215,219c
+def revoke_selected_route_locked(reason: str) -> None:
+    global selected_route, failed_route, route_generation, proof_valid_until, dns_observation
+    dns_observation = None
+    failed_route = selected_route
+    safe_event.clear()
+    selected_route = None
+    proof_valid_until = 0.0
+    route_generation += 1
+    close_all_active()
+    route_changed.set()
+    logging.warning("Dedicated route %s closed: %s", failed_route, reason)
+
+
+def route_snapshot_locked(dns_session: str | None = None) -> tuple[str, int] | None:
+    if selected_route is None:
+        return None
+    if (stop_event.is_set() or time.monotonic() >= proof_valid_until
+            or not 0 <= time.time() - transport_checked_wall < PROOF_TTL):
+        revoke_selected_route_locked("fresh proof expired or gate stopping")
+        return None
+    snapshot = (selected_route, route_generation)
+    observation = dns_observation
+    if (observation and observation[2]["status"] == "verified"
+            and (time.monotonic() >= observation[3]
+                 or not 0 <= time.time() - observation[2]["checked_at"] < DNS_PROOF_TTL)):
+        # Also check elapsed wall time after sleep, when a monotonic clock may pause.
+        revoke_selected_route_locked("DNS proof expired; checking other dedicated protocols")
+        return None
+    if dns_session is not None and (not dns_session or not observation
+            or observation[:2] != (snapshot, dns_session) or observation[2]["status"] != "verified"):
+        return None
+    return snapshot if safe_event.is_set() else None
+
+
+def route_snapshot(dns_session: str | None = None) -> tuple[str, int] | None:
+    with route_state_lock:
+        return route_snapshot_locked(dns_session)
+
+
+def owned_snapshot_locked(session_id):
+    global failed_route
+    snapshot = route_snapshot_locked()
+    if snapshot is None:
+        return None
+    if (dns_observation is not None and dns_observation[:2] == (snapshot, session_id)
+            and session_id and dns_observation[2].get("status") == "verified"):
+        return snapshot
+    new_owner = dns_observation is not None and dns_observation[1] != session_id
+    revoke_selected_route_locked("session or DNS evidence changed; revalidating candidates")
+    if new_owner:
+        failed_route = None  # A new session can still prefer a healthy primary.
+    return None
+
+
+def apply_selected_fast_probe(snapshot: tuple[str, int], ok: bool, reason: str) -> bool:
+    with route_state_lock:
+        if route_snapshot_locked() != snapshot:
+            return False
+        if not ok:
+            revoke_selected_route_locked(reason)
+        return ok
+
+
+def run_dedicated_fast_check(route: str, timeout: float) -> tuple[bool, str]:
+    started = time.monotonic()
+    try:
+        from ccg_guard import check_fast, state_for_route
+
+        state = state_for_route(load_state(), route)
+        controller = state.get("controller")
+        if not isinstance(controller, dict) or controller.get("kind") != "unix":
+            return False, "dedicated controller must use a local Unix socket"
+        if state["upstream_port"] != same_exit_route_ports.get(route):
+            return False, "dedicated listener does not match the selected route"
+        reason = check_fast(state)
+    except Exception as error:
+        return False, type(error).__name__
+    if time.monotonic() - started >= timeout:
+        return False, "TimeoutExpired"
+    return (False, reason) if reason is not None else (True, "")
+
+
+class CandidateProof(NamedTuple):
+    route: str
+    generation: int
+    session: tuple[str, str | None]
+    proved_at: float
+    proved_wall: float
+    dns_result: dict
+    dns_expires: float
+
+
+def candidate_session():
+    permit = live_session(load_state())
+    return permit.get("session_id"), permit.get("probe_token")
+
+
+def verify_dedicated_candidate(route, generation, session, cancelled):
+    global progress_stage
+    from ccg_guard import TLS_CONTEXT
+    from dns_probe import measure
+
+    def current():
+        if cancelled.is_set() or stop_event.is_set() or candidate_session() != session:
+            return False
+        with route_state_lock:
+            return route_generation == generation and selected_route is None
+
+    if not current():
+        return None
+    started = time.monotonic()
+    ok, reason = run_guard("--probe", 14, route)
+    logging.info("Candidate route=%s stage=transport outcome=%s elapsed_ms=%d", route,
+                 "passed" if ok else "failed", round((time.monotonic() - started) * 1000))
+    if not ok:
+        logging.warning("Dedicated route %s fresh proof failed: %s", route, reason)
+        return None
+    proved_at = time.monotonic()
+    proved_wall = time.time()
+    if not current():
+        return None
+    with route_state_lock:
+        if route_generation == generation and progress_stage == "route":
+            progress_stage = "dns"
+    started = time.monotonic()
+    result = measure(same_exit_route_ports[route], TLS_CONTEXT, FIXED_IP, still_valid=current)
+    logging.info("Candidate route=%s stage=dns outcome=%s elapsed_ms=%d",
+                 route, result["status"], round((time.monotonic() - started) * 1000))
+    if result["status"] != "verified" or not current():
+        return None
+    # Preserve time for the first scheduled renewal after a slow DNS response.
+    if (time.monotonic() - proved_at >= PROOF_TTL - 18
+            or not 0 <= time.time() - proved_wall < PROOF_TTL - 18):
+        ok, reason = run_guard("--renew", 14, route)
+        if not ok or not current():
+            return None
+        proved_at = time.monotonic()
+        proved_wall = time.time()
+    ok, reason = run_guard("--fast", 5, route)
+    if not ok:
+        logging.warning("Dedicated route %s policy check failed: %s", route, reason)
+        return None
+    return CandidateProof(route, generation, session, proved_at, proved_wall, result, started + DNS_PROOF_TTL)
+
+
+def select_dedicated_candidate(proof):
+    global selected_route, route_generation, proof_valid_until, transport_checked_wall, dns_observation
+    with route_state_lock:
+        now = time.monotonic()
+        if (stop_event.is_set() or selected_route is not None or route_generation != proof.generation
+                or candidate_session() != proof.session or not proof.session[0]
+                or now >= proof.proved_at + PROOF_TTL or not 0 <= time.time() - proof.proved_wall < PROOF_TTL
+                or now >= proof.dns_expires
+                or proof.dns_result.get("status") != "verified"
+                or not 0 <= time.time() - proof.dns_result["checked_at"] < DNS_PROOF_TTL):
+            return False
+        route_generation += 1
+        selected_route = proof.route
+        proof_valid_until = proof.proved_at + PROOF_TTL
+        transport_checked_wall = proof.proved_wall
+        dns_observation = ((proof.route, route_generation), proof.session[0], proof.dns_result, proof.dns_expires)
+        safe_event.set()
+    logging.info("Dedicated route %s opened with fresh exit and DNS proof", proof.route)
+    return True
+
+
+def probe_dedicated_routes(routes: list[str], generation: int) -> int:
+    global progress_stage
+    session = candidate_session()
+    if not routes or not session[0]:
+        return 2
+    cancelled = threading.Event()
+    completed = queue.SimpleQueue()
+
+    def verify(route):
+        proof = None
+        try:
+            proof = verify_dedicated_candidate(route, generation, session, cancelled)
+        except Exception as error:
+            logging.warning("Dedicated route %s verification failed: %s", route, type(error).__name__)
+        finally:
+            with candidate_lock:
+                candidates_in_flight.discard(route)
+            completed.put(proof)
+
+    def start(route):
+        # One worker per configured protocol, including leftovers from a cancelled batch.
+        with candidate_lock:
+            if route in candidates_in_flight:
+                return False
+            candidates_in_flight.add(route)
+            try:
+                threading.Thread(target=verify, args=(route,), daemon=True).start()
+            except RuntimeError:
+                candidates_in_flight.discard(route)
+                return False
+        return True
+
+    preferred = routes[0] == next(iter(same_exit_route_ports))
+    with route_state_lock:
+        progress_stage = "route" if preferred else "backup"
+    try:
+        pending = int(start(routes[0])) if preferred else 0
+        remaining = routes[1:] if preferred else routes
+        # Give HY2 a short lead. A slow or failed primary never holds up both backups.
+        launch_backups_at = time.monotonic() + PRIMARY_HEAD_START
+        while pending or remaining:
+            if stop_event.is_set() or candidate_session() != session:
+                return 0
+            with route_state_lock:
+                if route_generation != generation:
+                    return 0
+            if remaining and (not pending or time.monotonic() >= launch_backups_at):
+                with route_state_lock:
+                    progress_stage = "backup"
+                pending += sum(start(route) for route in remaining)
+                remaining = []
+            if not pending:
+                break
+            try:
+                proof = completed.get(timeout=0.1)
+            except queue.Empty:
+.
+179,213d
+134,177c
+            ok, reason = run_guard("--fast", 5)
+            apply_fast_probe(ok, reason)
+        except Exception as error:
+            apply_fast_probe(False, type(error).__name__)
+.
+127,132c
+    """Single node: no selector writes, no fallback, two independent monitors."""
+    threading.Thread(target=strict_probe_loop, daemon=True).start()
+    while not stop_event.wait(1):
+.
+125a
+def apply_strict_probe(ok: bool, reason: str) -> None:
+    global proof_valid_until
+    # Serialize expiry and event updates with the fast monitor. Otherwise a
+    # fast result read just before failure could re-open an already closed gate.
+    with route_state_lock:
+        proof_valid_until = time.monotonic() + PROOF_TTL if ok else 0.0
+        if not ok:
+            safe_event.clear()
+            close_all_active()
+    if not ok:
+        logging.warning("fresh residential probe failed closed: %s", reason)
+
+
+def apply_fast_probe(ok: bool, reason: str) -> None:
+    with route_state_lock:
+        if ok and time.monotonic() < proof_valid_until:
+            safe_event.set()
+            return
+        was_open = safe_event.is_set()
+        safe_event.clear()
+        close_all_active()
+    if was_open:
+        logging.warning("residential gate closed: %s", reason if not ok else "fresh proof expired")
+
+def is_public_target(host: str) -> bool:
+    host = host.lower().rstrip(".")
+    try:
+        address = ipaddress.ip_address(host)
+        return address.version == 4 and address.is_global and not address.is_multicast
+    except ValueError:
+        # Local device names can survive fake-IP DNS as hostnames. Keep them
+        # out of the residential proxy without resolving them on this Mac.
+        return ("." in host and not host.endswith(
+            (".local", ".lan", ".localhost", ".localdomain", ".home.arpa")
+        ) and host not in ("home.arpa",))
+
+
+def strict_probe_loop() -> None:
+    while not stop_event.is_set():
+        ok, reason = run_guard("--probe", 25)
+        apply_strict_probe(ok, reason)
+        # A failed route remains blocked throughout revalidation, but does not
+        # wait the normal ten seconds before beginning its recovery check.
+        stop_event.wait(10 if ok else 2)
+
+
+.
+60c
+    reason = []
+    for line in (result.stdout or "").strip().splitlines():
+        if line.startswith("PROBE_DIAG "):
+            logging.info("%s", line)
+        else:
+            reason.append(line)
+.
+58a
+        logging.warning("guard stage=%s outcome=%s elapsed_ms=%s", mode,
+                        type(error).__name__, round((time.monotonic() - started) * 1000))
+.
+50c
+            command,
+.
+47c
+def run_guard(mode: str, timeout: float, route: str | None = None) -> Tuple[bool, str]:
+    started = time.monotonic()
+    command = [sys.executable, str(GUARD), mode]
+    if route is not None:
+        command.append(route)
+.
+28a
+route_state_lock = threading.Lock()
+proof_valid_until = 0.0
+PROOF_TTL = 30
+transport_checked_wall = 0.0
+same_exit_route_ports: dict[str, int] = {}
+selected_route: str | None = None
+failed_route: str | None = None
+route_generation = time.monotonic_ns()
+route_changed = threading.Event()
+candidate_lock = threading.Lock()
+candidates_in_flight: set[str] = set()
+PRIMARY_HEAD_START = 4.0
+progress_stage = "route"
+DNS_REFRESH_INTERVAL = 300
+DNS_PROOF_TTL = 600
+DNS_RETRY_INTERVAL = 5
+dns_observation: tuple[tuple[str, int], str, dict, float] | None = None
+.
+21a
+from session_policy import FIXED_IP, application_access, live_session, probe_access
+.
+15c
+from typing import NamedTuple, Optional, Tuple
+.
+6a
+import ipaddress
+import json
+import queue
+from urllib.parse import urlsplit
+.
